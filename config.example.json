@@ -1,0 +1,1 @@
+{"host":"127.0.0.1","idleTimeoutSeconds":600,"pathMappings":[{"from":"/workspaces/my-app","to":"/Users/me/Developer/my-app"}],"port":8765,"upstreamCommand":["/usr/bin/xcrun","mcpbridge"],"upstreamEnvironment":{}}

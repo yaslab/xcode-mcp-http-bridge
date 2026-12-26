@@ -1,0 +1,57 @@
+import Foundation
+import MCP
+
+// テスト用モックstdio MCPサーバー。
+// - echo_path: 引数 path をそのままテキストと structuredContent で返す
+// - add_dynamic_tool: 新しいツールを登録し list_changed を発生させる
+
+let server = Server(name: "mock-mcp-server", version: "0.1.0")
+
+await server.addTool(
+    Tool(
+        name: "echo_path",
+        description: "Returns the given path",
+        inputSchema: [
+            "type": "object",
+            "properties": ["path": ["type": "string", "description": "Path to echo"]],
+            "required": ["path"],
+        ],
+        outputSchema: [
+            "type": "object",
+            "properties": ["path": ["type": "string"]],
+        ]
+    )
+) { arguments, _ in
+    let path = arguments["path"]?.stringValue ?? ""
+    return CallTool.Result(
+        content: [.text("path is \(path)")],
+        structuredContent: .object(["path": .string(path)])
+    )
+}
+
+await server.addTool(
+    Tool(
+        name: "add_dynamic_tool",
+        description: "Registers a new tool at runtime",
+        inputSchema: ["type": "object", "properties": [:]]
+    )
+) { _, _ in
+    await server.addTool(
+        Tool(
+            name: "dynamic_tool",
+            description: "Added at runtime",
+            inputSchema: ["type": "object", "properties": [:]]
+        )
+    ) { _, _ in
+        .text("dynamic")
+    }
+    return .text("added")
+}
+
+try await server.start(transport: StdioTransport())
+do {
+    try await server.waitUntilFinished()
+} catch {
+    FileHandle.standardError.write(Data("mock-mcp-server: \(error)\n".utf8))
+    exit(1)
+}
