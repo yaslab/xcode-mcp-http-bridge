@@ -103,3 +103,8 @@ Xcode実機（mcpbridge）との接続はmacOS上で別途確認が要る。
 - 署名スクリプト: `scripts/sign.sh "<Developer ID Application証明書名>"`
 - launchd常駐テンプレート: [launchd/com.example.xcode-mcp-http-bridge.plist](launchd/com.example.xcode-mcp-http-bridge.plist)
 - CI: GitHub Actions（macOSランナーで build / test / release build）
+- 実Xcode MCP動作確認: [.github/workflows/xcode-mcp-smoke.yml](.github/workflows/xcode-mcp-smoke.yml)。
+  xcode-27イメージ上でヘッドレスモードを有効化し、ブリッジ経由で
+  initialize → tools/list → 読み取り系tools/call を実行する。重いため手動実行
+  （workflow_dispatch）のみ。結果はActionsのログで、ツール名一覧と
+  失敗時の `mcp-server status`・ブリッジ／監査ログを確認する。

@@ -1,0 +1,78 @@
+name: Xcode MCP smoke
+
+# xcode-27イメージ上で実Xcode MCP（ヘッドレス）相手にブリッジを動かす動作確認。
+# macOSランナーは重く、ヘッドレス許可まわりの挙動も未確認のため、
+# 毎pushでは回さず手動実行（workflow_dispatch）のみにする。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Versions
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+          swift --version
+          xcrun --find mcpbridge || true
+          xcrun mcp-server --help || true
+
+      - name: Build (release)
+        run: swift build -c release
+
+      - name: Enable headless Xcode MCP
+        run: |
+          sudo xcrun mcp-server enable
+          sudo xcrun mcp-server allow-folder "$GITHUB_WORKSPACE" --always \
+            || sudo xcrun mcp-server allow-folder "$GITHUB_WORKSPACE" --for-24-hours
+          xcrun mcp-server status --format json || xcrun mcp-server status || true
+
+      - name: Start bridge
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke"
+          cat > "$RUNNER_TEMP/smoke/config.json" <<JSON
+          {
+            "host": "127.0.0.1",
+            "port": 8765,
+            "upstreamCommand": ["/usr/bin/xcrun", "mcpbridge"],
+            "pathMappings": [],
+            "auditLogPath": "$RUNNER_TEMP/smoke/audit.log",
+            "idleTimeoutSeconds": 600
+          }
+          JSON
+          nohup .build/release/xcode-mcp-http-bridge \
+            --config "$RUNNER_TEMP/smoke/config.json" \
+            > "$RUNNER_TEMP/smoke/bridge.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/smoke/bridge.pid"
+          sleep 2
+          cat "$RUNNER_TEMP/smoke/bridge.log" || true
+
+      - name: Smoke test against real Xcode MCP
+        env:
+          SMOKE_WORKDIR: ${{ runner.temp }}/smoke
+        run: bash scripts/xcode-mcp-smoke.sh
+
+      - name: Diagnostics
+        if: always()
+        run: |
+          echo "=== mcp-server status ==="
+          xcrun mcp-server status --format json || xcrun mcp-server status || true
+          echo "=== bridge log ==="
+          cat "$RUNNER_TEMP/smoke/bridge.log" || true
+          echo "=== audit log ==="
+          cat "$RUNNER_TEMP/smoke/audit.log" || true
+          echo "=== smoke artifacts ==="
+          ls -la "$RUNNER_TEMP/smoke" || true
+          for f in init-body.txt tools-list.txt tools-call.txt; do
+            echo "--- $f ---"
+            cat "$RUNNER_TEMP/smoke/$f" 2>/dev/null || true
+          done
+          kill "$(cat "$RUNNER_TEMP/smoke/bridge.pid")" 2>/dev/null || true
