@@ -179,6 +179,10 @@ Xcode実機（mcpbridge）との接続はmacOS上で別途確認が要る。
 - 長時間ツール（ビルド・テスト）のキャンセルの中継（進捗通知は中継実装済みで、モック相手にテスト済み。実Xcode相手は未確認）。
 - ツール定義・結果の素通し精度（`outputSchema` と `structuredContent` の不整合など）。
 
+## 開発
+
+コミット前に `swift format` でフォーマットすること。詳細は [AGENTS.md](AGENTS.md) を参照。
+
 ## ライセンス
 
 MIT License。詳細は [LICENSE](LICENSE) を参照。
