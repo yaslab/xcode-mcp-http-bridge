@@ -281,11 +281,150 @@ class CheckBuildResultTest(unittest.TestCase):
             self.reasons({"structuredContent": {"build": {"errorCount": 2}}}), []
         )
 
-    def test_no_structured_data_uses_plain_check(self):
-        self.assertEqual(
-            self.reasons({"content": [{"type": "text", "text": "build finished"}]}),
-            [],
+    def test_plain_text_build_failed_is_failure(self):
+        reasons = self.reasons({"content": [{"type": "text", "text": "Build failed"}]})
+        self.assertNotEqual(reasons, [])
+        self.assertIn("indicates failure", reasons[0])
+
+    def test_sentence_build_result_failure_is_failure(self):
+        # 実Xcodeの失敗時は buildResult が文章形式になる見込み。
+        # errors が空でも文章だけで失敗と判定する。
+        result = {
+            "structuredContent": {
+                "buildResult": "The project failed to build.",
+                "elapsedTime": 12.3,
+                "errors": [],
+            }
+        }
+        self.assertNotEqual(self.reasons(result), [])
+
+    def test_sentence_build_result_success_is_ok(self):
+        result = {"structuredContent": {"buildResult": "The project built successfully."}}
+        self.assertEqual(self.reasons(result), [])
+
+    def test_measured_real_success_response_is_ok(self):
+        # 2026-12-26に実Xcodeで実測した成功レスポンス形式。
+        # structuredContent と content.text 内JSON の両方に同じ内容が入る。
+        data = {
+            "buildResult": "The project built successfully.",
+            "elapsedTime": 145.77,
+            "errors": [],
+            "fullLogPath": "/var/folders/xx/BuildProject-Log-1234.txt",
+        }
+        result = {
+            "structuredContent": data,
+            "content": [{"type": "text", "text": json.dumps(data)}],
+        }
+        self.assertEqual(self.reasons(result), [])
+
+    def test_measured_failure_shape_is_failure_once(self):
+        # 失敗見込み形式（文章＋errors非空）。重複した理由は1回だけ出す。
+        data = {
+            "buildResult": "The project failed to build.",
+            "elapsedTime": 12.3,
+            "errors": [{"message": "cannot find 'Foo' in scope"}],
+            "fullLogPath": "/var/folders/xx/BuildProject-Log-1234.txt",
+        }
+        result = {
+            "structuredContent": data,
+            "content": [{"type": "text", "text": json.dumps(data)}],
+        }
+        reasons = self.reasons(result)
+        self.assertNotEqual(reasons, [])
+        self.assertEqual(len(reasons), len(set(reasons)))
+
+    def test_cancelled_build_is_failure(self):
+        for result in (
+            {"structuredContent": {"buildResult": "The build was cancelled."}},
+            {"structuredContent": {"buildResult": "Build canceled"}},
+            {"content": [{"type": "text", "text": "Build cancelled by user"}]},
+        ):
+            self.assertNotEqual(self.reasons(result), [], result)
+
+    def test_empty_result_is_indeterminate_failure(self):
+        for result in (
+            {},
+            {"content": []},
+            {"content": [{"type": "text", "text": ""}]},
+            {"structuredContent": {}},
+        ):
+            reasons = self.reasons(result)
+            self.assertNotEqual(reasons, [], result)
+            self.assertIn("could not determine", reasons[0])
+
+    def test_unknown_outcome_is_indeterminate_failure(self):
+        # 成否を確定できない形式は成功扱いにしない。
+        for result in (
+            {"content": [{"type": "text", "text": "build finished"}]},
+            {"structuredContent": {"buildResult": "The build finished."}},
+            {"structuredContent": {"elapsedTime": 1.0, "errors": []}},
+            {"structuredContent": {"buildResult": None}},
+        ):
+            reasons = self.reasons(result)
+            self.assertNotEqual(reasons, [], result)
+            self.assertIn("could not determine", reasons[0])
+
+    def test_long_build_log_failed_in_middle_is_not_failure(self):
+        # ビルドログ全文中の failed では誤検出しない。要約は最終行だけ見る。
+        log = "\n".join(
+            ["Compile Foo.swift", "warning: previous attempt failed, retrying"]
+            + [f"Compile Module{i}.swift" for i in range(20)]
+            + ["** BUILD SUCCEEDED **"]
         )
+        result = {"content": [{"type": "text", "text": log}]}
+        self.assertEqual(self.reasons(result), [])
+
+    def test_long_build_log_without_success_summary_is_indeterminate(self):
+        log = "\n".join(
+            ["error: something failed"] + [f"line {i}" for i in range(20)] + ["done"]
+        )
+        reasons = self.reasons({"content": [{"type": "text", "text": log}]})
+        self.assertNotEqual(reasons, [])
+        self.assertIn("could not determine", reasons[0])
+
+    def test_long_build_log_failed_summary_line_is_failure(self):
+        log = "\n".join([f"line {i}" for i in range(20)] + ["** BUILD FAILED **"])
+        reasons = self.reasons({"content": [{"type": "text", "text": log}]})
+        self.assertNotEqual(reasons, [])
+        self.assertIn("indicates failure", reasons[0])
+
+    def test_failed_outside_summary_fields_is_not_searched(self):
+        # 要約でないフィールドや進捗通知中の failed では誤検出しない。
+        result = {
+            "structuredContent": {
+                "buildResult": "The project built successfully.",
+                "errors": [],
+                "fullLogPath": "/tmp/failed-build-log.txt",
+                "warnings": ["a previous build failed"],
+            }
+        }
+        self.assertEqual(self.reasons(result), [])
+        payload = {"jsonrpc": "2.0", "id": 4, "result": result}
+        progress = (
+            'data: {"jsonrpc":"2.0","method":"notifications/progress",'
+            '"params":{"message":"Build failed earlier"}}\n\n'
+        )
+        text = progress + "data: " + json.dumps(payload) + "\n"
+        self.assertEqual(smoke.check_build_result(text, 4, 0, 200), [])
+
+    def test_camel_case_status_values(self):
+        self.assertEqual(
+            self.reasons({"structuredContent": {"status": "buildSucceeded"}}), []
+        )
+        self.assertNotEqual(
+            self.reasons({"structuredContent": {"status": "buildFailed"}}), []
+        )
+        self.assertEqual(
+            self.reasons({"structuredContent": {"success": "true"}}), []
+        )
+
+    def test_success_sentence_with_zero_errors_is_ok(self):
+        result = {
+            "structuredContent": {
+                "buildResult": "The project built successfully with 0 errors."
+            }
+        }
+        self.assertEqual(self.reasons(result), [])
 
 
 class ErrorKindTest(unittest.TestCase):
@@ -323,6 +462,61 @@ class ErrorKindTest(unittest.TestCase):
 
     def test_no_final_response_is_other(self):
         self.assertEqual(self.kind(PROGRESS), "other")
+
+    APPROVAL_TEXT = (
+        "Xcode is waiting for the user to approve this request; "
+        "approve it, then retry."
+    )
+
+    def payload(self, request_id, result):
+        return "data: " + json.dumps(
+            {"jsonrpc": "2.0", "id": request_id, "result": result}
+        ) + "\n\n"
+
+    def approval_result(self):
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": self.APPROVAL_TEXT}],
+        }
+
+    def test_approval_phrase_in_success_result_is_none(self):
+        # 正常結果（isErrorでない）中の承認待ち文字列では再実行しない。
+        text = self.payload(
+            4, {"content": [{"type": "text", "text": self.APPROVAL_TEXT}]}
+        )
+        self.assertEqual(self.kind(text), "none")
+
+    def test_approval_phrase_in_progress_notification_is_none(self):
+        progress = (
+            "data: " + json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {"message": self.APPROVAL_TEXT},
+                }
+            ) + "\n\n"
+        )
+        self.assertEqual(self.kind(progress + OK_RESULT), "none")
+
+    def test_approval_phrase_in_other_request_is_none(self):
+        # 別リクエストIDの承認待ちエラーでは、このリクエストを再実行しない。
+        text = self.payload(99, self.approval_result()) + OK_RESULT
+        self.assertEqual(self.kind(text), "none")
+        # 対象IDの最終レスポンスが無ければ承認待ちとは判定しない。
+        self.assertEqual(self.kind(self.payload(99, self.approval_result())), "other")
+
+    def test_approval_phrase_in_structured_content_is_approval(self):
+        text = self.payload(
+            4, {"isError": True, "structuredContent": {"message": self.APPROVAL_TEXT}}
+        )
+        self.assertEqual(self.kind(text), "approval")
+
+    def test_approval_phrase_in_jsonrpc_error_is_other(self):
+        text = (
+            'data: {"jsonrpc":"2.0","id":4,"error":{"code":-32603,'
+            '"message":"waiting for the user to approve this request"}}\n'
+        )
+        self.assertEqual(self.kind(text), "other")
 
 
 REAL_WORKSPACE = "/Users/runner/work/xcode-mcp-http-bridge/xcode-mcp-http-bridge"
@@ -601,6 +795,189 @@ class StatusCliTest(unittest.TestCase):
         self.assertIn("name alone", result.stderr)
 
 
+MOCK_CURL = r"""#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+out = headers = fmt = None
+method, body, url = "GET", "", ""
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "-o":
+        i += 1; out = args[i]
+    elif a == "-D":
+        i += 1; headers = args[i]
+    elif a == "-w":
+        i += 1; fmt = args[i]
+    elif a == "-X":
+        i += 1; method = args[i]
+    elif a == "-d":
+        i += 1; body = args[i]
+    elif a in ("-H", "--max-time"):
+        i += 1
+    elif a.startswith("http"):
+        url = a
+    i += 1
+
+scenario = os.environ.get("MOCK_SCENARIO", "ok")
+state = os.environ["MOCK_STATE_DIR"]
+os.makedirs(state, exist_ok=True)
+
+
+def count(key):
+    path = os.path.join(state, key)
+    n = int(open(path).read()) if os.path.exists(path) else 0
+    n += 1
+    open(path, "w").write(str(n))
+    return n
+
+
+def log(line):
+    with open(os.environ["MOCK_LOG"], "a") as f:
+        f.write(line + "\n")
+
+
+def respond(code, text, exit_code=0):
+    if out and out != "/dev/null":
+        with open(out, "w") as f:
+            f.write(text)
+    if fmt:
+        sys.stdout.write(fmt.replace("%{http_code}", str(code)))
+    return exit_code
+
+
+def sse(payload):
+    return "data: " + json.dumps(payload) + "\n"
+
+
+APPROVAL = ("Xcode is waiting for the user to approve this request; "
+            "approve it, then retry.")
+
+if url.endswith("/health"):
+    log("GET health")
+    sys.exit(0)
+if method == "DELETE":
+    log("DELETE")
+    delete_exit = int(os.environ.get("MOCK_DELETE_EXIT", "0"))
+    sys.exit(respond(0 if delete_exit else 200, "", delete_exit))
+
+try:
+    request = json.loads(body) if body else {}
+except Exception:
+    request = {}
+req_method, req_id = request.get("method", ""), request.get("id")
+
+if req_method == "initialize":
+    log("initialize")
+    if scenario == "init_fail":
+        sys.exit(respond(200, sse({"jsonrpc": "2.0", "id": 1, "result": {
+            "isError": True, "content": [{"type": "text", "text": "boom"}]}})))
+    if headers:
+        with open(headers, "w") as f:
+            f.write("HTTP/1.1 200 OK\r\nMcp-Session-Id: session-123\r\n\r\n")
+    sys.exit(respond(200, sse({"jsonrpc": "2.0", "id": 1,
+                               "result": {"protocolVersion": "2025-11-25"}})))
+if req_method == "notifications/initialized":
+    log("initialized")
+    sys.exit(respond(202, ""))
+if req_method == "tools/list":
+    log("tools/list")
+    if scenario == "tools_list_fail":
+        sys.exit(respond(200, sse({"jsonrpc": "2.0", "id": 2, "result": {
+            "isError": True, "content": [{"type": "text", "text": "boom"}]}})))
+    tools = [
+        {"name": "XcodeListWindows",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "XcodeOpenWorkspace",
+         "inputSchema": {"type": "object",
+                         "properties": {"path": {"type": "string"}},
+                         "required": ["path"]}},
+        {"name": "BuildProject",
+         "inputSchema": {"type": "object",
+                         "properties": {"tabIdentifier": {"type": "string"}},
+                         "required": ["tabIdentifier"]}},
+    ]
+    sys.exit(respond(200, sse({"jsonrpc": "2.0", "id": 2,
+                               "result": {"tools": tools}})))
+if req_method == "tools/call":
+    name = request.get("params", {}).get("name", "")
+    n = count("call-" + name)
+    log("tools/call " + name)
+    if name == "XcodeListWindows":
+        if scenario == "approval_then_success" and n == 1:
+            sys.exit(respond(200, sse({"jsonrpc": "2.0", "id": req_id, "result": {
+                "isError": True,
+                "content": [{"type": "text", "text": APPROVAL}]}})))
+        text = APPROVAL if scenario == "phrase_in_success" else "ok"
+        payload = sse({"jsonrpc": "2.0", "id": req_id, "result": {
+            "content": [{"type": "text", "text": text}]}})
+        if scenario == "phrase_in_progress":
+            payload = sse({"jsonrpc": "2.0",
+                           "method": "notifications/progress",
+                           "params": {"message": APPROVAL}}) + "\n" + payload
+        if scenario == "phrase_other_id":
+            payload = sse({"jsonrpc": "2.0", "id": 99, "result": {
+                "isError": True,
+                "content": [{"type": "text", "text": APPROVAL}]}}) + "\n" + payload
+        sys.exit(respond(200, payload))
+    if name == "XcodeOpenWorkspace":
+        if scenario == "open_fail":
+            sys.exit(respond(200, sse({"jsonrpc": "2.0", "id": req_id, "result": {
+                "isError": True,
+                "content": [{"type": "text", "text": "cannot open"}]}})))
+        data = {"tabIdentifier": "TAB-1"}
+        sys.exit(respond(200, sse({"jsonrpc": "2.0", "id": req_id, "result": {
+            "structuredContent": data,
+            "content": [{"type": "text", "text": json.dumps(data)}]}})))
+    if name == "BuildProject":
+        if scenario == "build_fail":
+            data = {"buildResult": "The project failed to build.",
+                    "elapsedTime": 1.0, "errors": [{"message": "boom"}],
+                    "fullLogPath": "/tmp/BuildProject-Log-1.txt"}
+        else:
+            data = {"buildResult": "The project built successfully.",
+                    "elapsedTime": 1.0, "errors": [],
+                    "fullLogPath": "/tmp/BuildProject-Log-1.txt"}
+        sys.exit(respond(200, sse({"jsonrpc": "2.0", "id": req_id, "result": {
+            "structuredContent": data,
+            "content": [{"type": "text", "text": json.dumps(data)}]}})))
+
+log("unknown " + req_method)
+sys.exit(respond(200, ""))
+"""
+
+MOCK_XCRUN = r"""#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+state = os.environ["MOCK_STATE_DIR"]
+os.makedirs(state, exist_ok=True)
+if "status" in args:
+    path = os.path.join(state, "status-count")
+    n = int(open(path).read()) if os.path.exists(path) else 0
+    n += 1
+    open(path, "w").write(str(n))
+    workspace = os.environ["MOCK_REAL_WORKSPACE"]
+    if os.environ.get("MOCK_SCENARIO") == "approval_then_success" and n > 1:
+        agent = {"id": "A-1", "status": "pending", "subject": {"agent": {"_0": {
+            "name": "xcode-mcp-http-bridge",
+            "trust": {"unsigned": {
+                "path": workspace + "/.build/release/xcode-mcp-http-bridge"}}}}}}
+        folder = {"id": "F-1", "status": "pending", "subject": {"folder": {"_0": {
+            "projectName": os.path.basename(workspace),
+            "subtreeRoot": workspace}}}}
+        print(json.dumps({"permission": {
+            "pendingAgentApprovals": [agent],
+            "pendingFolderApprovals": [folder]}}))
+    else:
+        print(json.dumps({"permission": {}}))
+elif "approve" in args:
+    with open(os.environ["MOCK_LOG"], "a") as f:
+        f.write("approve " + " ".join(args) + "\n")
+"""
+
+
 class SmokeShellTest(unittest.TestCase):
     def run_shell(self, env_overrides, stub_xcrun_exit=None):
         with tempfile.TemporaryDirectory() as tmp:
@@ -626,6 +1003,50 @@ class SmokeShellTest(unittest.TestCase):
                 ["bash", SMOKE_SH], capture_output=True, text=True, env=env, timeout=60
             )
 
+    def run_mock_shell(self, scenario="ok", env_overrides=None):
+        """モック curl / xcrun / sudo / sleep でスモーク全体を実行する。
+
+        戻り値は (実行結果, モックの呼び出しログ行一覧)。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_dir = os.path.join(tmp, "bin")
+            os.makedirs(stub_dir)
+            stubs = {
+                "curl": MOCK_CURL,
+                "xcrun": MOCK_XCRUN,
+                "sudo": "#!/bin/sh\nexec \"$@\"\n",
+                "sleep": "#!/bin/sh\nexit 0\n",
+            }
+            for name, content in stubs.items():
+                path = os.path.join(stub_dir, name)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(content)
+                os.chmod(path, 0o755)
+            env = dict(os.environ)
+            for key in list(env):
+                if key.startswith(("SMOKE_", "MOCK_")):
+                    del env[key]
+            log_path = os.path.join(tmp, "mock.log")
+            env.update(
+                {
+                    "PATH": stub_dir + os.pathsep + env.get("PATH", ""),
+                    "SMOKE_WORKDIR": os.path.join(tmp, "work"),
+                    "MOCK_SCENARIO": scenario,
+                    "MOCK_STATE_DIR": os.path.join(tmp, "state"),
+                    "MOCK_LOG": log_path,
+                    "MOCK_REAL_WORKSPACE": REAL_WORKSPACE,
+                }
+            )
+            env.update(env_overrides or {})
+            result = subprocess.run(
+                ["bash", SMOKE_SH], capture_output=True, text=True, env=env, timeout=60
+            )
+            log_lines = []
+            if os.path.exists(log_path):
+                with open(log_path, encoding="utf-8") as f:
+                    log_lines = f.read().splitlines()
+            return result, log_lines
+
     def test_auto_approve_requires_agent_path_or_workspace(self):
         result = self.run_shell({"SMOKE_AUTO_APPROVE": "1"})
         self.assertNotEqual(result.returncode, 0)
@@ -643,6 +1064,76 @@ class SmokeShellTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("exited with code 3", result.stderr)
         self.assertIn("approval baseline could not be captured", result.stderr)
+
+    def test_normal_success_calls_once_and_deletes_session_once(self):
+        result, log = self.run_mock_shell(env_overrides={"SMOKE_SKIP_BUILD": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.count("tools/call XcodeListWindows"), 1)
+        self.assertEqual(log.count("DELETE"), 1)
+
+    def test_full_success_with_build_deletes_session_once(self):
+        result, log = self.run_mock_shell()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.count("tools/call BuildProject"), 1)
+        self.assertEqual(log.count("DELETE"), 1)
+
+    def test_approval_phrase_false_positives_do_not_retry(self):
+        # 正常結果・進捗通知・別リクエスト中の承認待ち文字列では再実行しない。
+        for scenario in ("phrase_in_success", "phrase_in_progress", "phrase_other_id"):
+            with self.subTest(scenario=scenario):
+                result, log = self.run_mock_shell(
+                    scenario, {"SMOKE_SKIP_BUILD": "1"}
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(log.count("tools/call XcodeListWindows"), 1)
+                self.assertEqual(log.count("DELETE"), 1)
+
+    def test_real_approval_pending_retries_after_approving(self):
+        result, log = self.run_mock_shell(
+            "approval_then_success",
+            {
+                "SMOKE_SKIP_BUILD": "1",
+                "SMOKE_AUTO_APPROVE": "1",
+                "SMOKE_REAL_WORKSPACE": REAL_WORKSPACE,
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.count("tools/call XcodeListWindows"), 2)
+        self.assertEqual(
+            len([line for line in log if line.startswith("approve ")]), 2
+        )
+        self.assertEqual(log.count("DELETE"), 1)
+
+    def test_failure_paths_delete_session(self):
+        for scenario, overrides in (
+            ("tools_list_fail", {"SMOKE_SKIP_BUILD": "1"}),
+            ("open_fail", {}),
+            ("build_fail", {}),
+        ):
+            with self.subTest(scenario=scenario):
+                result, log = self.run_mock_shell(scenario, overrides)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(log.count("DELETE"), 1)
+
+    def test_initialize_failure_does_not_delete(self):
+        result, log = self.run_mock_shell(
+            "init_fail", {"SMOKE_SKIP_BUILD": "1"}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(log.count("DELETE"), 0)
+
+    def test_delete_failure_keeps_original_exit_code(self):
+        result, log = self.run_mock_shell(
+            env_overrides={"SMOKE_SKIP_BUILD": "1", "MOCK_DELETE_EXIT": "7"}
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.count("DELETE"), 1)
+        result, log = self.run_mock_shell(
+            "tools_list_fail",
+            {"SMOKE_SKIP_BUILD": "1", "MOCK_DELETE_EXIT": "7"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(log.count("DELETE"), 1)
 
 
 if __name__ == "__main__":

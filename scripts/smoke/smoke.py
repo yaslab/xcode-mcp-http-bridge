@@ -24,8 +24,10 @@
                                       ID一致の最終レスポンス・errorなし・resultあり・
                                       isErrorでない）を満たさなければ終了コード1
   check-build-result FILE --request-id ID --curl-exit N --http-code N
-                                      check-resultに加え、構造化データに
-                                      ビルド失敗が示されていれば終了コード1
+                                      check-resultに加え、ビルド結果の要約
+                                      （buildResult等の文章・短い要約テキスト・
+                                      構造化データ）で失敗が示される場合と、
+                                      成功と確定できない場合に終了コード1
   pending-ids                         stdinの mcp-server status JSON から
                                       保留中の承認idを1行1件で出す（開始前スナップショット用）。
                                       構造が不正なら0件と区別して終了コード1
@@ -150,8 +152,65 @@ def check_result(text, request_id, curl_exit, http_code, expected_http=200):
 
 _BUILD_SUCCESS_KEYS = {"success", "succeeded", "buildsucceeded", "issuccess", "buildsuccess"}
 _BUILD_STATUS_KEYS = {"status", "state", "result", "buildstatus", "buildresult", "outcome"}
-_BUILD_FAILURE_VALUES = {"failed", "failure", "error", "buildfailed", "build_failed", "unsuccessful"}
+_BUILD_FAILURE_VALUES = {
+    "failed", "failure", "error", "buildfailed", "unsuccessful",
+    "cancelled", "canceled", "buildcancelled", "buildcanceled",
+    "aborted", "interrupted", "timeout", "timedout",
+}
+_BUILD_SUCCESS_VALUES = {
+    "success", "succeeded", "successful", "buildsucceeded", "buildsuccessful",
+    "buildsuccess", "completedsuccessfully", "passed", "ok", "true", "yes",
+}
 _BUILD_ERROR_COUNT_KEYS = {"errorcount", "errorscount", "numberoferrors", "builderrorcount"}
+# 要約テキストとして判定する上限。ビルドログ全文のような長いテキストは
+# 全文検索せず、最後の非空行（"** BUILD SUCCEEDED **" 等の要約行）だけを見る。
+_BUILD_SUMMARY_MAX_CHARS = 1000
+_BUILD_SUMMARY_MAX_LINES = 3
+_BUILD_LAST_LINE_MAX_CHARS = 200
+
+
+def _classify_build_summary(text):
+    """要約文が示す成否を "success" / "failure" / None（判定不能）で返す。
+
+    実Xcodeの BuildProject は buildResult に文章を返す
+    （成功時 "The project built successfully."、2026-12-26実測。
+    失敗時も文章形式で errors が非空になる見込み）。そのため
+    "failed" 等の完全一致だけでなく文章中の語で判定する。
+    否定された件数（"0 errors"、"no failures"）は失敗として数えない。
+    失敗・キャンセルを示す語は成功を示す語より優先する
+    （"built successfully with errors" のような矛盾した要約を
+    成功扱いにしないため）。
+    """
+    normalized = " ".join(text.strip().lower().split())
+    if not normalized:
+        return None
+    exact = re.sub(r"[^a-z]", "", normalized)
+    if exact in _BUILD_FAILURE_VALUES or exact in ("false", "no"):
+        return "failure"
+    if exact in _BUILD_SUCCESS_VALUES:
+        return "success"
+    normalized = re.sub(
+        r"\b(?:no|0|zero)\s+(?:failed|failures?|errors?)\b", "", normalized
+    )
+    if re.search(r"\b(?:cancelled|canceled|aborted|interrupted)\b", normalized):
+        return "failure"
+    if re.search(
+        r"\b(?:failed|failure|failures|unsuccessful)\b"
+        r"|\bdid not succeed\b|\bnot (?:successful|succeed|succeeded)\b"
+        r"|\btimed out\b|\btimeout\b",
+        normalized,
+    ):
+        return "failure"
+    if re.search(r"\berrors?\b", normalized):
+        # "Build completed with errors" 等。0件・無しは上で除去済み。
+        return "failure"
+    if re.search(
+        r"\bsuccessfully\b|\bsucceeded\b|\bsuccessful\b|\bsuccess\b"
+        r"|\bpassed\b|^ok$",
+        normalized,
+    ):
+        return "success"
+    return None
 
 
 def _structured_values(result):
@@ -173,50 +232,159 @@ def _structured_values(result):
     return values
 
 
-def _build_failure_reasons(value, path="structuredContent"):
-    """構造化データが明示するビルド失敗の理由一覧。未知の形は失敗にしない。"""
+def _plain_texts(result):
+    """content.text のうちJSON（dict/list）でない通常テキスト一覧。"""
+    texts = []
+    content = result.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if not (isinstance(item, dict) and isinstance(item.get("text"), str)):
+                continue
+            try:
+                parsed = json.loads(item["text"].strip())
+            except Exception:
+                texts.append(item["text"])
+                continue
+            if not isinstance(parsed, (dict, list)):
+                texts.append(item["text"])
+    return texts
+
+
+def _build_verdict(value, path="structuredContent", depth=0):
+    """構造化データの判定 (失敗理由一覧, 成功の証拠があるか, 判定不能な要約一覧)。
+
+    判定は buildResult 等の要約フィールドと success / errorCount / errors /
+    exitCode のような成否フィールドに限定する。fullLogPath や warnings の
+    文章など、要約でないフィールド中の "failed" は検索しない。
+    未知の形の要約はここでは失敗にせず判定不能として返し、成功の証拠が
+    他に無ければ呼び出し側で失敗にする。
+    """
     reasons = []
+    unknown = []
+    succeeded = False
     if isinstance(value, list):
         for index, item in enumerate(value):
-            reasons.extend(_build_failure_reasons(item, f"{path}[{index}]"))
-        return reasons
+            sub_reasons, sub_succeeded, sub_unknown = _build_verdict(
+                item, f"{path}[{index}]", depth + 1
+            )
+            reasons.extend(sub_reasons)
+            succeeded = succeeded or sub_succeeded
+            unknown.extend(sub_unknown)
+        return reasons, succeeded, unknown
     if not isinstance(value, dict):
-        return reasons
+        return reasons, succeeded, unknown
     for key, item in value.items():
         normalized = re.sub(r"[^a-z]", "", str(key).lower())
-        if normalized in _BUILD_SUCCESS_KEYS and item is False:
-            reasons.append(f"build result {path}.{key} is false")
-        elif normalized in _BUILD_STATUS_KEYS and isinstance(item, str):
-            if item.strip().lower() in _BUILD_FAILURE_VALUES:
+        if normalized in _BUILD_SUCCESS_KEYS:
+            if item is True or (
+                isinstance(item, str) and _classify_build_summary(item) == "success"
+            ):
+                succeeded = True
+            elif item is False or (
+                isinstance(item, str) and _classify_build_summary(item) == "failure"
+            ):
                 reasons.append(f"build result {path}.{key} is {item!r}")
+            elif depth <= 2:
+                unknown.append(f"{path}.{key} is {item!r}")
+        elif normalized in _BUILD_STATUS_KEYS:
+            if isinstance(item, str):
+                verdict = _classify_build_summary(item)
+                if verdict == "failure":
+                    reasons.append(f"build result {path}.{key} is {item!r}")
+                elif verdict == "success":
+                    succeeded = True
+                elif depth <= 2:
+                    unknown.append(f"{path}.{key} is {item!r}")
+            elif item is True:
+                succeeded = True
+            elif item is False:
+                reasons.append(f"build result {path}.{key} is false")
+            elif not isinstance(item, (dict, list)) and depth <= 2:
+                unknown.append(f"{path}.{key} is {item!r}")
         elif normalized in _BUILD_ERROR_COUNT_KEYS and isinstance(item, (int, float)):
             if not isinstance(item, bool) and item > 0:
                 reasons.append(f"build result {path}.{key} is {item}")
         elif normalized in ("exitcode", "exitstatus") and isinstance(item, int):
-            if not isinstance(item, bool) and item != 0:
-                reasons.append(f"build result {path}.{key} is {item}")
+            if not isinstance(item, bool):
+                if item != 0:
+                    reasons.append(f"build result {path}.{key} is {item}")
+                else:
+                    succeeded = True
         elif normalized == "errors" and isinstance(item, list) and item:
             reasons.append(f"build result {path}.{key} has {len(item)} error(s)")
         if isinstance(item, (dict, list)):
-            reasons.extend(_build_failure_reasons(item, f"{path}.{key}"))
-    return reasons
+            sub_reasons, sub_succeeded, sub_unknown = _build_verdict(
+                item, f"{path}.{key}", depth + 1
+            )
+            reasons.extend(sub_reasons)
+            succeeded = succeeded or sub_succeeded
+            unknown.extend(sub_unknown)
+    return reasons, succeeded, unknown
+
+
+def _plain_text_verdict(text):
+    """通常テキストの判定 (失敗理由一覧, 成功の証拠があるか, 判定不能な要約一覧)。
+
+    短い要約テキスト（"Build failed" 等）は全文を判定する。ビルドログ
+    全文のような長いテキストは全文中の "failed" で誤検出しないよう、
+    最後の非空行だけを要約行として判定する。判定できない場合は
+    判定不能として返し、成功の証拠が他に無ければ失敗になる。
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return [], False, []
+    if len(lines) <= _BUILD_SUMMARY_MAX_LINES and len(text) <= _BUILD_SUMMARY_MAX_CHARS:
+        summary = text.strip()
+    elif len(lines[-1]) <= _BUILD_LAST_LINE_MAX_CHARS:
+        summary = lines[-1]
+    else:
+        return [], False, ["build result text is too long to determine the outcome"]
+    verdict = _classify_build_summary(summary)
+    if verdict == "failure":
+        return [f"build summary text indicates failure: {summary[:200]!r}"], False, []
+    if verdict == "success":
+        return [], True, []
+    return [], False, [f"build summary text is {summary[:200]!r}"]
 
 
 def check_build_result(text, request_id, curl_exit, http_code, expected_http=200):
-    """check_result に加え、構造化データが示すビルド失敗も失敗にする。
+    """check_result に加え、ビルドの成否そのものを判定する。
 
-    isError が立っていなくても structuredContent / content.text 内JSON に
-    success=false や status=failed 等があれば成功扱いにしない。構造化
-    データが無い・未知の形の場合は check_result の判定だけを使う。
+    isError が立っていなくても、buildResult 等の要約フィールドの文章
+    （"The project failed to build." 等）、短い要約テキスト
+    （"Build failed" 等）、構造化データ（success=false、errors 非空等）が
+    失敗を示せば成功扱いにしない。逆に成功の証拠（成功を示す要約、
+    success=true、exitCode=0 等）が何も無い場合も、成否判定不能として
+    失敗にする（空の結果や未知の形式を成功扱いにしないため）。
+    進捗通知や要約でないフィールド、ビルドログ全文中の語は検索しない。
     """
     reasons = check_result(text, request_id, curl_exit, http_code, expected_http)
     payloads, _errors = parse_payloads(text)
     response = final_response(payloads, request_id)
     result = response.get("result") if isinstance(response, dict) else None
     if isinstance(result, dict):
+        failures = []
+        unknown = []
+        succeeded = False
         for value in _structured_values(result):
-            reasons.extend(_build_failure_reasons(value))
-    return reasons
+            sub_failures, sub_succeeded, sub_unknown = _build_verdict(value)
+            failures.extend(sub_failures)
+            succeeded = succeeded or sub_succeeded
+            unknown.extend(sub_unknown)
+        for plain in _plain_texts(result):
+            sub_failures, sub_succeeded, sub_unknown = _plain_text_verdict(plain)
+            failures.extend(sub_failures)
+            succeeded = succeeded or sub_succeeded
+            unknown.extend(sub_unknown)
+        reasons.extend(failures)
+        if not failures and not succeeded and not reasons:
+            detail = f" ({'; '.join(dict.fromkeys(unknown))})" if unknown else ""
+            reasons.append(
+                "could not determine whether the build succeeded: "
+                f"no recognizable build success indication{detail}"
+            )
+    # structuredContent と content.text 内JSON の重複で理由を二重に出さない。
+    return list(dict.fromkeys(reasons))
 
 
 APPROVAL_PHRASE = "waiting for the user to approve this request"
@@ -227,8 +395,27 @@ TIMEOUT_PHRASES = (
 )
 
 
+def _all_strings(value):
+    """dict/list 中の文字列を再帰的に集める。"""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _all_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _all_strings(item)
+
+
 def error_kind(text, request_id):
     """最終レスポンスのエラー種別: none / approval / timeout / other。
+
+    判定はリクエストIDに一致する最終レスポンスだけを見る。進捗通知や
+    別リクエストのレスポンス中の文字列、isError でない正常結果中の
+    文字列では承認待ち・タイムアウトと判定しない（承認待ちの誤検出で
+    ツール呼び出しを再実行しないため）。最終レスポンスが isError の
+    ときだけ、その本文（content / structuredContent 中の文字列）で
+    承認待ち・タイムアウトのメッセージを確認する。
 
     ワークスペースを開く際、Swiftパッケージのディレクトリは認識されるが
     実行先解決（hasResolvedInitialRunDestination）で30秒タイムアウトする
@@ -244,13 +431,7 @@ def error_kind(text, request_id):
     result = response.get("result")
     if not isinstance(result, dict) or not result.get("isError"):
         return "none"
-    content = result.get("content")
-    texts = []
-    if isinstance(content, list):
-        for item in content:
-            if isinstance(item, dict) and isinstance(item.get("text"), str):
-                texts.append(item["text"])
-    body = "\n".join(texts) or json.dumps(result)
+    body = "\n".join(_all_strings(result))
     if APPROVAL_PHRASE in body:
         return "approval"
     if any(phrase in body for phrase in TIMEOUT_PHRASES):

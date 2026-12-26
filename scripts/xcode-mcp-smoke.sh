@@ -22,6 +22,8 @@
 # （pendingAgentApprovals）とフォルダ承認（pendingFolderApprovals、
 # subtreeRoot が親ディレクトリの場合がある）は別途必要なことがある。
 # SMOKE_SKIP_BUILD=1 で開く/ビルドを省略する（モック上流でのローカル確認用）。
+# initialize 成功後は、失敗経路でも EXIT トラップでセッションを DELETE して
+# 解放する（initialize 自体が失敗した場合は DELETE しない）。
 # Python部分は scripts/smoke/smoke.py に分離してある。単体テストは
 #   python3 -m unittest discover -s scripts/smoke
 # でLinuxでも実行できる。
@@ -65,6 +67,34 @@ LAST_CURL_EXIT=0
 
 # 直近の approve_pending で承認に成功した件数。
 APPROVED_COUNT=0
+
+# initialize 成功後のセッションIDと、DELETE 済みかどうか。
+# 失敗経路でもセッションを解放するため EXIT トラップから使う。
+# initialize 失敗時は空のままなので DELETE しない。
+SESSION_ID=""
+SESSION_DELETED=0
+
+# セッションを DELETE して解放する（1回だけ）。DELETE 自体が失敗しても
+# 元の終了コードは変えない（呼び出し側・トラップ側で維持する）。
+cleanup_session() {
+  if [ -n "$SESSION_ID" ] && [ "$SESSION_DELETED" != "1" ]; then
+    SESSION_DELETED=1
+    curl -s -o /dev/null -w '[smoke] DELETE session: HTTP %{http_code}\n' \
+      --max-time 30 \
+      -X DELETE "$BASE/mcp" -H "Mcp-Session-Id: $SESSION_ID" || true
+  fi
+}
+
+# EXIT トラップ: 元の終了コードを保存し、セッション解放後も維持する。
+cleanup_on_exit() {
+  local status=$?
+  cleanup_session
+  exit "$status"
+}
+trap cleanup_on_exit EXIT
+# 中断時も EXIT トラップ経由でセッションを解放する。
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # 自動承認の設定が対象を特定できる形になっているか確認する。
 # SMOKE_AUTO_APPROVE=1 で対象エージェントパスもワークスペースも未設定なら、
@@ -170,10 +200,15 @@ EOF
 }
 
 # ツール呼び出し応答が承認待ちエラーかどうか。
+# $1: 応答ファイル, $2: リクエストID。
 # 実形式: result.isError=true、本文に
 # "Xcode is waiting for the user to approve this request; ..."。
+# 応答全体の grep ではなく smoke.py の error_kind() で判定する。
+# ID一致の最終レスポンスが isError で、かつ承認待ちメッセージを含む
+# 場合だけ承認待ちとし、進捗通知・別リクエスト・正常結果中の
+# 同じ文字列では誤検出して再実行しない。
 is_approval_pending() {
-  grep -aqF "waiting for the user to approve this request" "$1"
+  [ "$(python3 "$SMOKE_PY" error-kind "$1" --request-id "$2")" = "approval" ]
 }
 
 # initializeを試み、成功したらセッションIDを標準出力へ出す。
@@ -247,7 +282,7 @@ call_tool_with_approval_retry() {
   local attempt
   for attempt in $(seq 1 "$APPROVAL_ATTEMPTS"); do
     call_tool_stream "$@"
-    if [ "$LAST_CURL_EXIT" != "0" ] || [ "$LAST_HTTP_CODE" != "200" ] || ! is_approval_pending "$5"; then
+    if [ "$LAST_CURL_EXIT" != "0" ] || [ "$LAST_HTTP_CODE" != "200" ] || ! is_approval_pending "$5" "$2"; then
       return 0
     fi
     log "tools/call $3 is waiting for approval (attempt $attempt/$APPROVAL_ATTEMPTS): HTTP $LAST_HTTP_CODE"
@@ -293,9 +328,10 @@ check_tool_result() {
     --http-code "$LAST_HTTP_CODE"
 }
 
-# ビルド結果の判定。check_tool_result の条件に加え、構造化データ
-# （structuredContent / content.text内JSON）に success=false や
-# status=failed 等の失敗が示されていれば失敗にする。
+# ビルド結果の判定。check_tool_result の条件に加え、buildResult 等の
+# 要約フィールドの文章・短い要約テキスト・構造化データで失敗が示される
+# 場合と、成功と確定できない場合に失敗にする（smoke.py の
+# check_build_result）。
 check_build_result() {
   python3 "$SMOKE_PY" check-build-result "$1" \
     --request-id "$2" \
@@ -326,6 +362,8 @@ main() {
 
   local session
   session="$(initialize)" || { log "initialize failed"; return 1; }
+  # 以降の失敗経路でも EXIT トラップで解放できるよう記録する。
+  SESSION_ID="$session"
   log "session: $session"
 
   post "$session" '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$WORKDIR/initialized-body.txt"
@@ -450,8 +488,8 @@ main() {
     log "build succeeded"
   fi
 
-  curl -s -o /dev/null -w '[smoke] DELETE session: HTTP %{http_code}\n' \
-    -X DELETE "$BASE/mcp" -H "Mcp-Session-Id: $session" || true
+  # 正常終了でもここで解放する。EXIT トラップと二重には実行されない。
+  cleanup_session
   log "smoke test finished"
 }
 
