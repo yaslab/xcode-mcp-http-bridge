@@ -31,6 +31,8 @@ public actor BridgeRouter {
     private var sessions: [String: ActiveSession] = [:]
     /// initialize 処理中（上流起動中）の数。上限判定に含める。
     private var starting = 0
+    /// initialize 処理中のタスク。shutdown 時にキャンセルして完了を待つ。
+    private var startingTasks: [UUID: Task<MCP.HTTPResponse, Never>] = [:]
     private var reaperTask: Task<Void, Never>?
     /// shutdown 開始後は新規 initialize を受け付けない。
     private var shuttingDown = false
@@ -58,6 +60,15 @@ public actor BridgeRouter {
     public func shutdown() async {
         shuttingDown = true
         reaperTask?.cancel()
+        // 初期化中の initialize をキャンセルし、完了まで待つ。
+        // 待たないと shutdown 完了後にセッションが登録されて残る。
+        // 初期化自体にもタイムアウトがあるため、待ちは有界。
+        for task in startingTasks.values {
+            task.cancel()
+        }
+        while starting > 0 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         let closing = Array(sessions.values)
         sessions = [:]
         // 上流が SIGTERM に応じないと1セッション約5秒かかるため並列に閉じる。
@@ -127,16 +138,30 @@ public actor BridgeRouter {
         }
 
         starting += 1
-        defer { starting -= 1 }
+        let taskID = UUID()
+        let task = Task { await self.initializeSession(request) }
+        startingTasks[taskID] = task
+        let response = await task.value
+        startingTasks.removeValue(forKey: taskID)
+        starting -= 1
+        return response
+    }
+
+    /// initialize 1件分の処理。shutdown からキャンセルされるため、
+    /// 登録の直前など await の後では必ず shuttingDown を再確認する。
+    private func initializeSession(_ request: MCP.HTTPRequest) async -> MCP.HTTPResponse {
         let session: BridgeSession
         do {
             session = try await BridgeSession.start(config: config, audit: audit, initializationTimeout: initializationTimeout)
         } catch {
+            if shuttingDown || error is CancellationError {
+                return .error(statusCode: 503, .internalError("Bridge is shutting down"))
+            }
             await audit.log(event: "session_start_failed", fields: ["error": String(describing: error)])
             return .error(statusCode: 502, .internalError("Upstream connection failed: \(error)"))
         }
 
-        if shuttingDown {
+        if shuttingDown || Task.isCancelled {
             await session.close()
             return .error(statusCode: 503, .internalError("Bridge is shutting down"))
         }
@@ -145,16 +170,27 @@ public actor BridgeRouter {
             await session.close()
             return response
         }
+        await session.setOnToolFinished { [weak self] in
+            await self?.touch(sessionID: id)
+        }
+        // await の間に shutdown が始まっていたら登録しない。
+        // ここから登録までは await がないため、shutdown と競合しない。
+        if shuttingDown || Task.isCancelled {
+            await session.close()
+            return .error(statusCode: 503, .internalError("Bridge is shutting down"))
+        }
         sessions[id] = ActiveSession(
             id: id, session: session, lastUsed: Date(), activeRequests: 1,
             notificationStreams: 0)
         session.setSessionID(id)
-        await session.setOnToolFinished { [weak self] in
-            await self?.touch(sessionID: id)
-        }
         await audit.log(
             event: "session_started",
             fields: ["session": id, "activeSessions": String(sessions.count)])
+        if shuttingDown {
+            sessions.removeValue(forKey: id)
+            await session.close(sessionID: id)
+            return .error(statusCode: 503, .internalError("Bridge is shutting down"))
+        }
         return tracked(response, sessionID: id, isNotificationStream: false)
     }
 
