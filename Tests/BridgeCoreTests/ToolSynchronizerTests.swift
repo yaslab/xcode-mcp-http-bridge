@@ -111,7 +111,7 @@ struct ToolSynchronizerTests {
     /// 応じず、解放後に正常終了する（遅れて戻る旧世代の再現）。
     private final class FakeFetch: Sendable {
         private struct State {
-            var queue: [(gate: Gate?, tools: [Tool])] = []
+            var queue: [(gate: Gate?, result: Result<[Tool], any Error>)] = []
             var callCount = 0
         }
 
@@ -120,7 +120,11 @@ struct ToolSynchronizerTests {
         var callCount: Int { state.withLock { $0.callCount } }
 
         func enqueue(_ tools: [Tool], gate: Gate? = nil) {
-            state.withLock { $0.queue.append((gate, tools)) }
+            state.withLock { $0.queue.append((gate, .success(tools))) }
+        }
+
+        func enqueueError(_ error: any Error, gate: Gate? = nil) {
+            state.withLock { $0.queue.append((gate, .failure(error))) }
         }
 
         func fetch(timeout: Duration) async throws -> [Tool] {
@@ -130,7 +134,36 @@ struct ToolSynchronizerTests {
             }
             guard let next else { return [] }
             await next.gate?.wait()
-            return next.tools
+            return try next.result.get()
+        }
+    }
+
+    /// 一時的な上流エラーの再現用。
+    private struct TransientFetchError: Error, CustomStringConvertible {
+        var description: String { "transient upstream error" }
+    }
+
+    /// 監査ログの記録先。JSON 1行ごとに保持する。
+    private final class AuditCapture: Sendable {
+        private let records = Mutex<[String]>([])
+
+        var lines: [String] { records.withLock { $0 } }
+
+        func append(_ data: Data) {
+            let line = String(decoding: data, as: UTF8.self)
+            records.withLock { $0.append(line) }
+        }
+
+        func contains(event: String, reason: String) -> Bool {
+            lines.contains { $0.contains("\"event\":\"\(event)\"") && $0.contains("\"reason\":\"\(reason)\"") }
+        }
+    }
+
+    private struct CaptureSink: AuditSink {
+        let capture: AuditCapture
+
+        mutating func write(_ data: Data) {
+            capture.append(data)
         }
     }
 
@@ -142,11 +175,17 @@ struct ToolSynchronizerTests {
         Tool(name: name, description: description, inputSchema: ["type": "object", "properties": [:]])
     }
 
-    private func makeSynchronizer(fetch: FakeFetch, registry: FakeToolRegistry) -> ToolSynchronizer {
-        ToolSynchronizer(
+    private func makeSynchronizer(fetch: FakeFetch, registry: FakeToolRegistry, auditCapture: AuditCapture? = nil) -> ToolSynchronizer {
+        let audit: AuditLog
+        if let auditCapture {
+            audit = AuditLog(sink: CaptureSink(capture: auditCapture))
+        } else {
+            audit = AuditLog(sink: DiscardSink())
+        }
+        return ToolSynchronizer(
             fetchTools: { timeout in try await fetch.fetch(timeout: timeout) },
             addTool: { tool in await registry.add(tool) },
-            audit: AuditLog(sink: DiscardSink()),
+            audit: audit,
             toolSyncTimeout: .seconds(60))
     }
 
@@ -314,5 +353,169 @@ struct ToolSynchronizerTests {
         }
         #expect(fetch.callCount == 2)
         #expect(registry.tools == (await synchronizer.registeredToolsSnapshot))
+    }
+    @Test func resyncContinuesAfterFirstAttemptTransientError() async throws {
+        // タイムアウト後の再同期1回目が通常エラーでも、自分の世代で
+        // 打ち切られず再試行を続ける（3回目で成功する）。
+        let fetch = FakeFetch()
+        let registry = FakeToolRegistry()
+        let synchronizer = makeSynchronizer(fetch: fetch, registry: registry)
+        let fetchGate = Gate()
+        fetch.enqueue([tool("old_tool")], gate: fetchGate)
+        fetch.enqueueError(TransientFetchError())
+        fetch.enqueueError(TransientFetchError())
+        fetch.enqueue([tool("new_tool")])
+
+        await #expect(throws: ToolSyncError.self) {
+            try await synchronizer.sync(timeout: .milliseconds(50))
+        }
+        fetchGate.release()
+
+        try await waitUntil("再同期で new_tool が登録される") {
+            await synchronizer.registeredToolsSnapshot.keys.sorted() == ["new_tool"]
+        }
+        #expect(fetch.callCount == 4)
+        #expect(registry.tools == (await synchronizer.registeredToolsSnapshot))
+    }
+
+    @Test func resyncSecondAttemptSucceedsAfterTransientError() async throws {
+        // 再同期1回目の通常エラーの後、2回目で成功して収束する。
+        let fetch = FakeFetch()
+        let registry = FakeToolRegistry()
+        let synchronizer = makeSynchronizer(fetch: fetch, registry: registry)
+        let fetchGate = Gate()
+        fetch.enqueue([tool("old_tool")], gate: fetchGate)
+        fetch.enqueueError(TransientFetchError())
+        fetch.enqueue([tool("new_tool")])
+
+        await #expect(throws: ToolSyncError.self) {
+            try await synchronizer.sync(timeout: .milliseconds(50))
+        }
+        fetchGate.release()
+
+        try await waitUntil("再同期で new_tool が登録される") {
+            await synchronizer.registeredToolsSnapshot.keys.sorted() == ["new_tool"]
+        }
+        #expect(fetch.callCount == 3)
+        #expect(registry.tools == (await synchronizer.registeredToolsSnapshot))
+    }
+
+    @Test func resyncThreeTransientFailuresRecordAuditLog() async throws {
+        // 再同期が3回連続で通常エラーになったら、理由・試行回数・
+        // エラーを監査ログへ残して終了し、それ以上取得しない。
+        let fetch = FakeFetch()
+        let registry = FakeToolRegistry()
+        let capture = AuditCapture()
+        let synchronizer = makeSynchronizer(fetch: fetch, registry: registry, auditCapture: capture)
+        let fetchGate = Gate()
+        fetch.enqueue([tool("old_tool")], gate: fetchGate)
+        fetch.enqueueError(TransientFetchError())
+        fetch.enqueueError(TransientFetchError())
+        fetch.enqueueError(TransientFetchError())
+        fetch.enqueue([tool("should_not_fetch")])
+
+        await #expect(throws: ToolSyncError.self) {
+            try await synchronizer.sync(timeout: .milliseconds(50))
+        }
+        fetchGate.release()
+
+        try await waitUntil("tools_resync_failed が記録される") {
+            capture.contains(event: "tools_resync_failed", reason: "max_attempts_exceeded")
+        }
+        #expect(capture.lines.contains { $0.contains("\"attempts\":\"3\"") && $0.contains("transient upstream error") })
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(fetch.callCount == 4)
+        #expect(await synchronizer.registeredToolsSnapshot.isEmpty)
+    }
+
+    @Test func resyncNonRetryableErrorRecordsAuditLogAndStops() async throws {
+        // cursorの繰り返しは再試行せず、理由を記録して終了する。
+        let fetch = FakeFetch()
+        let registry = FakeToolRegistry()
+        let capture = AuditCapture()
+        let synchronizer = makeSynchronizer(fetch: fetch, registry: registry, auditCapture: capture)
+        let fetchGate = Gate()
+        fetch.enqueue([tool("old_tool")], gate: fetchGate)
+        fetch.enqueueError(ToolSyncError.repeatedCursor("cursor-1"))
+        fetch.enqueue([tool("should_not_fetch")])
+
+        await #expect(throws: ToolSyncError.self) {
+            try await synchronizer.sync(timeout: .milliseconds(50))
+        }
+        fetchGate.release()
+
+        try await waitUntil("tools_resync_failed が記録される") {
+            capture.contains(event: "tools_resync_failed", reason: "non_retryable_error")
+        }
+        #expect(capture.lines.contains { $0.contains("\"attempts\":\"1\"") })
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(fetch.callCount == 2)
+    }
+
+    @Test func externalSyncDuringResyncDelegatesAndStopsRetry() async throws {
+        // 再同期中に外部から同期が要求されたら、再試行を続けず
+        // その外部同期へ委ねて終了する。
+        let fetch = FakeFetch()
+        let registry = FakeToolRegistry()
+        let capture = AuditCapture()
+        let synchronizer = makeSynchronizer(fetch: fetch, registry: registry, auditCapture: capture)
+        let fetchGate = Gate()
+        let attemptGate = Gate()
+        fetch.enqueue([tool("old_tool")], gate: fetchGate)
+        fetch.enqueueError(TransientFetchError(), gate: attemptGate)
+        fetch.enqueueError(TransientFetchError())
+        fetch.enqueue([tool("should_not_fetch")])
+
+        await #expect(throws: ToolSyncError.self) {
+            try await synchronizer.sync(timeout: .milliseconds(50))
+        }
+        fetchGate.release()
+        try await waitUntil("再同期の取得が始まる") { fetch.callCount == 2 }
+
+        let external = Task { try await synchronizer.sync() }
+        // 外部同期が実行中世代への再実行予約として登録されるまで待つ。
+        try await Task.sleep(for: .milliseconds(200))
+        attemptGate.release()
+        await #expect(throws: TransientFetchError.self) {
+            try await external.value
+        }
+
+        try await waitUntil("委譲が記録される") {
+            capture.contains(event: "tools_resync_failed", reason: "delegated_to_external_sync")
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        // 初回＋再同期試行＋外部同期の再実行分だけで、それ以上取得しない。
+        #expect(fetch.callCount == 3)
+        #expect(await synchronizer.registeredToolsSnapshot.isEmpty)
+    }
+
+    @Test func shutdownDuringResyncDoesNotStartNewAttempt() async throws {
+        // 再試行中の shutdown では新しい試行を開始せず、理由を記録する。
+        let fetch = FakeFetch()
+        let registry = FakeToolRegistry()
+        let capture = AuditCapture()
+        let synchronizer = makeSynchronizer(fetch: fetch, registry: registry, auditCapture: capture)
+        let fetchGate = Gate()
+        let attemptGate = Gate()
+        fetch.enqueue([tool("old_tool")], gate: fetchGate)
+        fetch.enqueue([tool("new_tool")], gate: attemptGate)
+        fetch.enqueue([tool("should_not_fetch")])
+
+        await #expect(throws: ToolSyncError.self) {
+            try await synchronizer.sync(timeout: .milliseconds(50))
+        }
+        fetchGate.release()
+        try await waitUntil("再同期の取得が始まる") { fetch.callCount == 2 }
+
+        await synchronizer.shutdown()
+        attemptGate.release()
+
+        try await waitUntil("shutdown が記録される") {
+            capture.contains(event: "tools_resync_failed", reason: "shutdown")
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(fetch.callCount == 2)
+        #expect(await synchronizer.registeredToolsSnapshot.isEmpty)
+        #expect(registry.addAttempts.isEmpty)
     }
 }

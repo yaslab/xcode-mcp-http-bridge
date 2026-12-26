@@ -91,7 +91,14 @@ private final class GenerationBox: Sendable {
 /// 遅れて戻った旧世代の取得結果や、発行済み1件の完了後に続く変更が
 /// 登録を書き換えることはない。発行済みの登録・解除は完了まで待ち、
 /// 結果を登録状態へ記録してSDKの実状態と一致させる。中断した場合は
-/// 再同期を予約し（集約して最大3試行）、最終状態を上流へ収束させる。
+/// 再同期を予約し、最終状態を上流へ収束させる。
+///
+/// 再同期の再試行方針: タイムアウトと一時的な上流エラーは最大3試行
+/// まで再試行する。cursorの繰り返しとページ数超過は再試行しても
+/// 直らないため記録して終了する。shutdown時は再試行しない。再同期中に
+/// 外部から同期が要求された場合は、その外部同期へ委ねて終了する。
+/// 成功以外の終了はすべて `tools_resync_failed` に理由・試行回数・
+/// エラーを記録する。
 ///
 /// 登録ハンドラーは `ToolInvoker` だけを強参照し、上流の変更通知
 /// ハンドラーは本オブジェクトを弱参照する（循環参照回避）。
@@ -128,6 +135,9 @@ actor ToolSynchronizer {
     /// 中断後の再同期予約。実行中・予約中のタスクへ集約する。
     private var resyncTask: Task<Void, Never>?
     private var resyncScheduledGeneration: Int?
+    /// 再同期中に外部から同期が要求されたか。要求された場合は
+    /// 再試行を続けず、その外部同期へ委ねる。
+    private var externalSyncRequestedDuringResync = false
 
     /// テスト用: 現在の登録状態。
     var registeredToolsSnapshot: [String: Tool] { registeredTools }
@@ -167,6 +177,9 @@ actor ToolSynchronizer {
     /// 連続しても初期化の制限時間を超えない）。失敗は待機者にも伝える
     /// （初回同期が失敗したのにツール空のセッションが始まるのを防ぐ）。
     func sync(timeout: Duration? = nil) async throws {
+        if resyncTask != nil {
+            externalSyncRequestedDuringResync = true
+        }
         let generationBox = GenerationBox()
         try await syncInternal(timeout: timeout ?? toolSyncTimeout, generationBox: generationBox)
     }
@@ -357,54 +370,174 @@ actor ToolSynchronizer {
     /// 再同期の最大試行回数。
     static let maxResyncAttempts = 3
 
-    private func runResync() async {
-        defer {
-            resyncTask = nil
-            resyncScheduledGeneration = nil
+    /// 再試行しても直らないエラーか。cursorの繰り返しとページ数超過は
+    /// 上流の応答形式の問題であり、再試行対象にしない。タイムアウトと
+    /// その他の上流エラーは一時的なものとして再試行する。
+    private static func isNonRetryableResyncError(_ error: any Error) -> Bool {
+        guard let syncError = error as? ToolSyncError else { return false }
+        switch syncError {
+        case .timeout:
+            return false
+        case .repeatedCursor, .tooManyPages:
+            return true
         }
+    }
+
+    /// 再同期の失敗を監査ログへ記録する。記録の await 中に新しい中断が
+    /// 集約されていたら true を返し、呼び出し側はその分を改めて試行する。
+    private func logResyncFailed(
+        reason: String, attempts: Int, error: (any Error)?,
+        handledScheduledGeneration: Int, ownGenerations: Set<Int>
+    ) async -> Bool {
+        await audit.log(
+            event: "tools_resync_failed",
+            fields: [
+                "reason": reason,
+                "attempts": String(attempts),
+                "error": error.map { String(describing: $0) } ?? "",
+            ])
+        guard !isShutdown, !Task.isCancelled, let scheduled = resyncScheduledGeneration else { return false }
+        return scheduled > handledScheduledGeneration && !ownGenerations.contains(scheduled)
+    }
+
+    private func runResync() async {
         var attempts = 0
-        while attempts < Self.maxResyncAttempts {
-            guard !isShutdown, !Task.isCancelled, let scheduled = resyncScheduledGeneration else { return }
-            // 予約後に新しい世代が始まっていたら、その世代に委ねる。
-            guard latestSyncGeneration <= scheduled else { return }
+        var lastError: (any Error)?
+        /// 自分自身の試行で開始した世代。通常エラーで失敗しても
+        /// 自分の世代を「外部の新しい世代」と誤認して打ち切らない。
+        var ownGenerations: Set<Int> = []
+        /// 対応済みの予約世代。これより新しい予約が集約されたら
+        /// 試行回数を数え直す。
+        var handledScheduledGeneration = resyncScheduledGeneration ?? 0
+        resyncLoop: while true {
+            if isShutdown || Task.isCancelled {
+                if await logResyncFailed(
+                    reason: "shutdown", attempts: attempts, error: lastError,
+                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
+                {
+                    continue resyncLoop
+                }
+                break resyncLoop
+            }
+            guard let scheduled = resyncScheduledGeneration else {
+                if await logResyncFailed(
+                    reason: "missing_schedule", attempts: attempts, error: lastError,
+                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
+                {
+                    continue resyncLoop
+                }
+                break resyncLoop
+            }
+            if scheduled > handledScheduledGeneration, !ownGenerations.contains(scheduled) {
+                // 試行中に集約された新しい中断分は試行回数を数え直す。
+                handledScheduledGeneration = scheduled
+                attempts = 0
+                externalSyncRequestedDuringResync = false
+            }
+            if latestSyncGeneration > scheduled, !ownGenerations.contains(latestSyncGeneration) {
+                // 予約後に外部の世代が始まっていたら、その世代に委ねる。
+                if await logResyncFailed(
+                    reason: "delegated_to_external_sync", attempts: attempts, error: lastError,
+                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
+                {
+                    continue resyncLoop
+                }
+                break resyncLoop
+            }
+            if externalSyncRequestedDuringResync, attempts > 0 {
+                if await logResyncFailed(
+                    reason: "delegated_to_external_sync", attempts: attempts, error: lastError,
+                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
+                {
+                    continue resyncLoop
+                }
+                break resyncLoop
+            }
+            guard attempts < Self.maxResyncAttempts else {
+                if await logResyncFailed(
+                    reason: "max_attempts_exceeded", attempts: attempts, error: lastError,
+                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
+                {
+                    continue resyncLoop
+                }
+                break resyncLoop
+            }
             attempts += 1
             let generationBox = GenerationBox()
             do {
                 try await syncInternal(timeout: toolSyncTimeout, generationBox: generationBox)
-                // 試行中に新しい世代の中断が集約されていたら、その分を
-                // 改めて試行する。
-                if let attemptGeneration = generationBox.generation,
-                    let scheduledNow = resyncScheduledGeneration,
-                    scheduledNow > attemptGeneration, !isShutdown
-                {
-                    attempts = 0
-                    continue
+                if let attemptGeneration = generationBox.generation {
+                    ownGenerations.insert(attemptGeneration)
                 }
-                return
-            } catch {
-                guard !isShutdown, !Task.isCancelled else { return }
-                if let attemptGeneration = generationBox.generation,
-                    let scheduledNow = resyncScheduledGeneration,
-                    scheduledNow > attemptGeneration
+                // 試行中に新しい中断が集約されていたら、その分を
+                // 改めて試行する（ループ先頭で試行回数を数え直す）。
+                if let scheduledNow = resyncScheduledGeneration,
+                    scheduledNow > handledScheduledGeneration,
+                    !ownGenerations.contains(scheduledNow), !isShutdown
                 {
-                    attempts = 0
-                    continue
+                    continue resyncLoop
+                }
+                break resyncLoop
+            } catch {
+                if let attemptGeneration = generationBox.generation {
+                    ownGenerations.insert(attemptGeneration)
+                }
+                lastError = error
+                if isShutdown || Task.isCancelled {
+                    if await logResyncFailed(
+                        reason: "shutdown", attempts: attempts, error: lastError,
+                        handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
+                    {
+                        continue resyncLoop
+                    }
+                    break resyncLoop
+                }
+                // 試行中に集約された新しい中断分は、試行回数を
+                // 数え直して改めて試行する。自分の試行のタイムアウトで
+                // 予約世代が自分の世代へ進んだ場合は集約ではない。
+                if let scheduledNow = resyncScheduledGeneration,
+                    scheduledNow > handledScheduledGeneration,
+                    !ownGenerations.contains(scheduledNow)
+                {
+                    continue resyncLoop
+                }
+                if externalSyncRequestedDuringResync
+                    || (latestSyncGeneration > (generationBox.generation ?? 0)
+                        && !ownGenerations.contains(latestSyncGeneration))
+                {
+                    if await logResyncFailed(
+                        reason: "delegated_to_external_sync", attempts: attempts, error: lastError,
+                        handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
+                    {
+                        continue resyncLoop
+                    }
+                    break resyncLoop
+                }
+                if Self.isNonRetryableResyncError(error) {
+                    if await logResyncFailed(
+                        reason: "non_retryable_error", attempts: attempts, error: lastError,
+                        handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
+                    {
+                        continue resyncLoop
+                    }
+                    break resyncLoop
                 }
                 if attempts >= Self.maxResyncAttempts {
-                    // 監査の完了を待つ間に新しい中断が集約されても取りこぼさないよう、
-                    // 記録は別タスクへ渡してすぐ戻る。
-                    let audit = self.audit
-                    let message = String(describing: error)
-                    let attemptCount = attempts
-                    Task {
-                        await audit.log(
-                            event: "tools_resync_failed",
-                            fields: ["error": message, "attempts": String(attemptCount)])
+                    if await logResyncFailed(
+                        reason: "max_attempts_exceeded", attempts: attempts, error: lastError,
+                        handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
+                    {
+                        continue resyncLoop
                     }
-                    return
+                    break resyncLoop
                 }
+                // タイムアウト・一時的な上流エラーは上限まで再試行する。
+                continue resyncLoop
             }
         }
+        resyncTask = nil
+        resyncScheduledGeneration = nil
+        externalSyncRequestedDuringResync = false
     }
 
     func observeToolListChanges() async {
