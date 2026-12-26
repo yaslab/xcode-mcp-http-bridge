@@ -2,11 +2,18 @@
 # 実Xcode MCP（ヘッドレス）相手のスモークテスト。
 # ブリッジが 127.0.0.1:8765 で起動済みである前提で、
 # initialize -> notifications/initialized -> tools/list -> tools/call（読み取り系1つ）
-# をcurlで実行する。承認待ちが出たら mcp-server status から保留を拾って承認し、リトライする。
+# -> ワークスペースを開く -> ビルド、をcurlで実行する。
+# ワークスペースはコンテナ側パス（SMOKE_CONTAINER_WORKSPACE）で開き、
+# ブリッジのパスマッピングで実パスへ変換されることを確認する。
+# 承認待ちが出たら mcp-server status から保留を拾って承認し、リトライする。
+# SMOKE_SKIP_BUILD=1 で開く/ビルドを省略する（モック上流でのローカル確認用）。
 set -u
 
 BASE="${BRIDGE_URL:-http://127.0.0.1:8765}"
 WORKDIR="${SMOKE_WORKDIR:-$PWD}"
+CONTAINER_WORKSPACE="${SMOKE_CONTAINER_WORKSPACE:-/workspaces/xcode-mcp-http-bridge}"
+REAL_WORKSPACE="${SMOKE_REAL_WORKSPACE:-}"
+BUILD_TIMEOUT="${SMOKE_BUILD_TIMEOUT:-1200}"
 mkdir -p "$WORKDIR"
 
 log() { echo "[smoke] $*" >&2; }
@@ -84,8 +91,8 @@ initialize() {
 }
 
 post() {
-  # $1: session id, $2: JSON body, $3: 出力ファイル
-  curl -s -o "$3" -w '%{http_code}' --max-time 120 \
+  # $1: session id, $2: JSON body, $3: 出力ファイル, $4: タイムアウト秒（省略時120）
+  curl -s -o "$3" -w '%{http_code}' --max-time "${4:-120}" \
     -X POST "$BASE/mcp" \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
@@ -108,6 +115,105 @@ for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
         last = line
 print(last)
 ' "$1"
+}
+
+
+# tools/callをSSEストリームで実行し、進捗通知をログに出しながら応答を保存する。
+# $1: session, $2: id, $3: tool name, $4: arguments JSON, $5: 出力ファイル, $6: タイムアウト秒
+call_tool_stream() {
+  local body
+  body="$(python3 -c '
+import json, sys
+print(json.dumps({"jsonrpc":"2.0","id":int(sys.argv[1]),"method":"tools/call",
+                  "params":{"name":sys.argv[2],"arguments":json.loads(sys.argv[3])}}))
+' "$2" "$3" "$4")"
+  log "tools/call $3 arguments=$4"
+  curl -sN --max-time "$6" -o "$5" -w '%{http_code}' \
+    -X POST "$BASE/mcp" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -H "Mcp-Session-Id: $1" \
+    -d "$body" || echo 000
+  # 進捗通知（notifications/progress等）をログへ
+  grep -a '"method":"notifications/' "$5" | head -20 >&2 || true
+}
+
+# tools/listから候補ツールを探し、inputSchemaに合わせて引数を組み立てる。
+# $1: 候補名（カンマ区切り）, $2: パスとして渡す値, $3: 識別子として渡す値（空可）
+# 標準出力: "ツール名<TAB>arguments JSON"。見つからなければ終了コード1。
+plan_tool_call() {
+  python3 - "$WORKDIR/tools-list.json" "$1" "$2" "$3" <<'PYEOF'
+import json, sys
+data = json.load(open(sys.argv[1]))
+tools = {t.get("name"): t for t in data.get("result", {}).get("tools", [])}
+candidates = [c for c in sys.argv[2].split(",") if c]
+path_value, id_value = sys.argv[3], sys.argv[4]
+name = next((c for c in candidates if c in tools), None)
+if name is None:
+    # 部分一致でも探す（例: BuildProject / XcodeBuildProject）
+    for c in candidates:
+        hit = [n for n in tools if n and c.lower() in n.lower()]
+        if hit:
+            name = sorted(hit, key=len)[0]
+            break
+if name is None:
+    print("available tools:", ", ".join(sorted(n for n in tools if n)), file=sys.stderr)
+    sys.exit(1)
+schema = tools[name].get("inputSchema") or {}
+props = schema.get("properties") or {}
+required = set(schema.get("required") or [])
+print(f"[smoke] tool {name} inputSchema: {json.dumps(schema)[:800]}", file=sys.stderr)
+args = {}
+for key, spec in props.items():
+    lk = key.lower()
+    if "path" in lk or lk in ("workspace", "project", "file", "directory", "folder"):
+        args[key] = path_value
+    elif id_value and ("tab" in lk or "identifier" in lk or lk.endswith("id")):
+        args[key] = id_value
+    elif key in required and isinstance(spec, dict) and spec.get("type") == "boolean":
+        args[key] = True
+    elif key in required and isinstance(spec, dict) and spec.get("enum"):
+        args[key] = spec["enum"][0]
+missing = required - set(args)
+if missing:
+    print(f"[smoke] WARNING: required args not filled for {name}: {sorted(missing)}", file=sys.stderr)
+print(name + "\t" + json.dumps(args))
+PYEOF
+}
+
+# tools/call応答から識別子らしき値（tabIdentifier等）を拾う。無ければ空。
+extract_identifier() {
+  python3 - "$1" <<'PYEOF'
+import json, re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+m = re.search(r'"(?:tabIdentifier|workspaceIdentifier|identifier)"\s*:\s*"([^"]+)"', text)
+if not m:
+    m = re.search(r'tabIdentifier:\s*([0-9A-Fa-f-]{36})', text)
+print(m.group(1) if m else "")
+PYEOF
+}
+
+# tools/call応答がエラーかどうか。エラーなら終了コード1。
+check_tool_result() {
+  python3 - "$1" <<'PYEOF'
+import json, sys
+last = ""
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    line = line.strip()
+    if line.startswith("data:") and line[5:].strip():
+        last = line[5:].strip()
+    elif line.startswith("{"):
+        last = line
+try:
+    data = json.loads(last)
+except Exception:
+    print("[smoke] response not parseable", file=sys.stderr); sys.exit(1)
+if "error" in data:
+    print("[smoke] JSON-RPC error:", json.dumps(data["error"])[:500], file=sys.stderr); sys.exit(1)
+result = data.get("result") or {}
+if result.get("isError"):
+    print("[smoke] tool returned isError:", json.dumps(result)[:800], file=sys.stderr); sys.exit(1)
+PYEOF
 }
 
 main() {
@@ -158,6 +264,56 @@ for candidate in ("XcodeListWindows", "XcodeListWorkspaces"):
     echo
   else
     log "WARNING: no known read-only tool (XcodeListWindows etc.) in tools/list; skipping tools/call"
+  fi
+
+  if [ "${SMOKE_SKIP_BUILD:-0}" != "1" ]; then
+    # ワークスペースを開く（コンテナ側パスで指定し、パスマッピングを確認する）
+    local plan open_tool open_args identifier=""
+    plan="$(plan_tool_call "XcodeOpenWorkspace,OpenWorkspace,XcodeOpenProject,OpenProject" "$CONTAINER_WORKSPACE" "")" \
+      || { log "no workspace-open tool found"; return 1; }
+    open_tool="$(printf '%s' "$plan" | cut -f1)"
+    open_args="$(printf '%s' "$plan" | cut -f2)"
+    code="$(call_tool_stream "$session" 4 "$open_tool" "$open_args" "$WORKDIR/open-workspace.txt" 300)"
+    log "tools/call $open_tool: HTTP $code"
+    cat "$WORKDIR/open-workspace.txt"; echo
+    if ! check_tool_result "$WORKDIR/open-workspace.txt"; then
+      # ディレクトリで開けなければ Package.swift を直接開く
+      log "retrying open with $CONTAINER_WORKSPACE/Package.swift"
+      plan="$(plan_tool_call "XcodeOpenWorkspace,OpenWorkspace,XcodeOpenProject,OpenProject" "$CONTAINER_WORKSPACE/Package.swift" "")" || return 1
+      open_args="$(printf '%s' "$plan" | cut -f2)"
+      code="$(call_tool_stream "$session" 5 "$open_tool" "$open_args" "$WORKDIR/open-workspace.txt" 300)"
+      log "tools/call $open_tool (Package.swift): HTTP $code"
+      cat "$WORKDIR/open-workspace.txt"; echo
+      check_tool_result "$WORKDIR/open-workspace.txt" || { log "open workspace failed"; return 1; }
+    fi
+    identifier="$(extract_identifier "$WORKDIR/open-workspace.txt")"
+    log "workspace identifier: ${identifier:-<none>}"
+
+    # パスマッピング確認: 応答に実パスが漏れていないこと
+    if [ -n "$REAL_WORKSPACE" ] && grep -aqF "$REAL_WORKSPACE" "$WORKDIR/open-workspace.txt"; then
+      log "WARNING: real path leaked in open response (path mapping reverse conversion may be incomplete)"
+    fi
+
+    # ビルド
+    local build_tool build_args
+    plan="$(plan_tool_call "BuildProject,XcodeBuildProject,Build,XcodeBuild" "$CONTAINER_WORKSPACE" "$identifier")" \
+      || { log "no build tool found"; return 1; }
+    build_tool="$(printf '%s' "$plan" | cut -f1)"
+    build_args="$(printf '%s' "$plan" | cut -f2)"
+    code="$(call_tool_stream "$session" 6 "$build_tool" "$build_args" "$WORKDIR/build.txt" "$BUILD_TIMEOUT")"
+    log "tools/call $build_tool: HTTP $code"
+    tail -c 4000 "$WORKDIR/build.txt"; echo
+    if ! check_tool_result "$WORKDIR/build.txt"; then
+      log "build failed; fetching build log if available"
+      plan="$(plan_tool_call "GetBuildLog,XcodeGetBuildLog,BuildLog" "$CONTAINER_WORKSPACE" "$identifier" || true)"
+      if [ -n "$plan" ]; then
+        code="$(call_tool_stream "$session" 7 "$(printf '%s' "$plan" | cut -f1)" "$(printf '%s' "$plan" | cut -f2)" "$WORKDIR/build-log.txt" 300)"
+        log "build log: HTTP $code"
+        tail -c 8000 "$WORKDIR/build-log.txt"; echo
+      fi
+      return 1
+    fi
+    log "build succeeded"
   fi
 
   curl -s -o /dev/null -w '[smoke] DELETE session: HTTP %{http_code}\n' \

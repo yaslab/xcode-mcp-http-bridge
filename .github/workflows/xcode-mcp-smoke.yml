@@ -14,7 +14,7 @@ jobs:
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
 
@@ -45,7 +45,7 @@ jobs:
             "host": "127.0.0.1",
             "port": 8765,
             "upstreamCommand": ["/usr/bin/xcrun", "mcpbridge"],
-            "pathMappings": [],
+            "pathMappings": [{ "from": "/workspaces/xcode-mcp-http-bridge", "to": "$GITHUB_WORKSPACE" }],
             "auditLogPath": "$RUNNER_TEMP/smoke/audit.log",
             "idleTimeoutSeconds": 600
           }
@@ -60,6 +60,9 @@ jobs:
       - name: Smoke test against real Xcode MCP
         env:
           SMOKE_WORKDIR: ${{ runner.temp }}/smoke
+          SMOKE_CONTAINER_WORKSPACE: /workspaces/xcode-mcp-http-bridge
+          SMOKE_REAL_WORKSPACE: ${{ github.workspace }}
+          SMOKE_BUILD_TIMEOUT: "1500"
         run: bash scripts/xcode-mcp-smoke.sh
 
       - name: Diagnostics
@@ -73,7 +76,7 @@ jobs:
           cat "$RUNNER_TEMP/smoke/audit.log" || true
           echo "=== smoke artifacts ==="
           ls -la "$RUNNER_TEMP/smoke" || true
-          for f in init-body.txt tools-list.txt tools-call.txt; do
+          for f in init-body.txt tools-list.txt tools-call.txt open-workspace.txt build.txt build-log.txt; do
             echo "--- $f ---"
             cat "$RUNNER_TEMP/smoke/$f" 2>/dev/null || true
           done
