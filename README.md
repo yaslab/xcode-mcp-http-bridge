@@ -24,7 +24,9 @@ Xcode（ヘッドレスモード）
 
 ## 要件
 
-- Swift 6.2.3以降、macOS 15以降（SDK要件）。Linuxでもビルド・テストできる（Xcode実機接続はmacOSのみ）。
+- macOS 27、Xcode 27系（ヘッドレスモード `xcrun mcp-server` を使うため）。
+- ビルドにはSwift 6.4以降（`Package.swift` の swift-tools-version 6.4、platforms は `.macOS(.v27)`）。
+- Linuxでもビルド・テストできる（Xcode実機接続はmacOSのみ）。
 
 ## 起動方法
 
@@ -57,8 +59,21 @@ swift build -c release
 }
 ```
 
-- `listenHost` は待ち受けホスト。既定は `127.0.0.1`（このMacからのみ到達可能）。
-  `--listen-host` でも上書きできる。旧キー `host` も読める。
+全項目は省略可能で、省略時は既定値になる。
+
+| 項目 | 既定値 | 説明 |
+| --- | --- | --- |
+| `listenHost` | `"127.0.0.1"` | 待ち受けホスト。`--listen-host` でも上書きできる。旧キー `host` も読める |
+| `port` | `8765` | 待ち受けポート（1〜65535）。`--port` でも上書きできる |
+| `upstreamCommand` | `["/usr/bin/xcrun", "mcpbridge"]` | 上流（stdio MCPサーバー）の起動コマンド。先頭は絶対パス |
+| `upstreamEnvironment` | `{}` | 上流プロセスへ追加で渡す環境変数 |
+| `pathMappings` | `[]` | パスマッピングの対応表。`from`（コンテナ側）→ `to`（Mac側）、どちらも絶対パス、重複不可 |
+| `auditLogPath` | なし | 監査ログの出力先ファイル。省略すると標準エラーへ出る |
+| `idleTimeoutSeconds` | `600` | セッションのアイドルタイムアウト（秒、正の値） |
+| `maxSessions` | `4` | 同時セッション数の上限（正の整数） |
+| `allowedTools` | なし（全許可） | 許可するツールのパターン。空配列は全拒否 |
+| `deniedTools` | `[]` | 拒否するツールのパターン。`allowedTools` より優先 |
+
 - 認証はない。`listenHost` を広げる場合は、下記「dev containerからの到達」の注意を読むこと。
 - `maxSessions` は同時セッション数の上限（既定4、正の整数のみ）。
   セッションごとに `mcpbridge` を1つ起動する。同じワークスペースを
@@ -148,7 +163,19 @@ Xcode実機（mcpbridge）との接続はmacOS上で別途確認が要る。
 - launchd常駐テンプレート: [launchd/com.example.xcode-mcp-http-bridge.plist](launchd/com.example.xcode-mcp-http-bridge.plist)
 - CI: GitHub Actions（macOSランナーで build / test / release build）
 - 実Xcode MCP動作確認: [.github/workflows/xcode-mcp-smoke.yml](.github/workflows/xcode-mcp-smoke.yml)。
-  xcode-27イメージ上でヘッドレスモードを有効化し、ブリッジ経由で
-  initialize → tools/list → 読み取り系tools/call を実行する。重いため手動実行
-  （workflow_dispatch）のみ。結果はActionsのログで、ツール名一覧と
-  失敗時の `mcp-server status`・ブリッジ／監査ログを確認する。
+  xcode-27イメージ（Xcode 27.3固定）上でヘッドレスモードを有効化し、ブリッジ経由で
+  initialize → tools/list → ワークスペースを開いてビルドまでを実行する
+  （パスマッピング経由）。重いため手動実行（workflow_dispatch）のみ。
+  結果はActionsのログで、ツール名一覧と失敗時の `mcp-server status`・
+  ブリッジ／監査ログを確認する。
+
+## 未検証事項
+
+- Mac実機での署名・恒常許可（`--always`）と、公証なしで通るか。
+- Podman Desktop実機で、コンテナから `host.containers.internal` 経由で到達できるか。
+- 長時間ツール（ビルド・テスト）の進捗通知とキャンセルの中継。
+- ツール定義・結果の素通し精度（`outputSchema` と `structuredContent` の不整合など）。
+
+## ライセンス
+
+MIT License。詳細は [LICENSE](LICENSE) を参照。
