@@ -13,3 +13,8 @@
   ```
 
 - フォーマット後は `swift build` と `swift test` が通ることを確認してからコミットすること。
+- JSONファイル（`.swift-format`、`config.example.json`、`Package.resolved` など）は `jq` でフォーマットすること。キーの順序は変えない（`--sort-keys` は使わない）。
+
+  ```sh
+  jq . <file> > <file>.tmp && mv <file>.tmp <file>
+  ```
