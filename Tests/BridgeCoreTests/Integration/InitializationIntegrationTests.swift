@@ -68,7 +68,7 @@ extension BridgeIntegrationTests {
         }
         @Test func originRejected() async throws {
             let router = try makeRouter()
-            try await withStartedRouter(router) {
+            await withStartedRouter(router) {
 
                 let response = await post(
                     router,
@@ -81,7 +81,7 @@ extension BridgeIntegrationTests {
         }
         @Test func invalidInitializeDoesNotStartUpstream() async throws {
             let router = try makeRouter(upstreamCommand: ["/nonexistent/mcpbridge"])
-            try await withStartedRouter(router) {
+            await withStartedRouter(router) {
                 let response = await router.handle(
                     MCP.HTTPRequest(
                         method: "POST",
@@ -92,7 +92,7 @@ extension BridgeIntegrationTests {
         }
         @Test func listToolsFailureFailsInitialize() async throws {
             let router = try makeRouter(upstreamEnvironment: ["MOCK_FAIL_LIST_TOOLS": "1"])
-            try await withStartedRouter(router) {
+            await withStartedRouter(router) {
                 let response = await post(router, body: Self.initializeBody)
                 #expect(response.statusCode == 502)
             }
@@ -135,7 +135,7 @@ extension BridgeIntegrationTests {
             let router = try makeRouter(
                 upstreamEnvironment: ["MOCK_REPEAT_CURSOR": "1"],
                 initializationTimeout: .seconds(10))
-            try await withStartedRouter(router) {
+            await withStartedRouter(router) {
                 let started = Date()
                 let response = await post(router, body: Self.initializeBody)
                 #expect(response.statusCode == 502)

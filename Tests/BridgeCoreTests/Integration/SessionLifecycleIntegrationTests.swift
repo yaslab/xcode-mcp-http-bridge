@@ -79,7 +79,7 @@ extension BridgeIntegrationTests {
         }
         @Test func concurrentInitializeRespectsLimit() async throws {
             let router = try makeRouter(maxSessions: 2)
-            try await withStartedRouter(router) {
+            await withStartedRouter(router) {
                 // 4件同時に initialize しても成功は上限の2件まで。
                 let responses = await withTaskGroup(of: MCP.HTTPResponse.self) { group in
                     for _ in 0..<4 {

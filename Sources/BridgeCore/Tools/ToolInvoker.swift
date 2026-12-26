@@ -69,7 +69,7 @@ final class ToolInvoker: Sendable {
         // カウンタ減算 → 進捗引き当て解除 → 完了通知。
         func finish() async {
             runningToolCount.withLock { $0 = max(0, $0 - 1) }
-            if let upstreamToken { progressContexts.withLock { $0.removeValue(forKey: upstreamToken) } }
+            if let upstreamToken { progressContexts.withLock { _ = $0.removeValue(forKey: upstreamToken) } }
             await onToolFinished.withLock { $0 }?()
         }
         do {

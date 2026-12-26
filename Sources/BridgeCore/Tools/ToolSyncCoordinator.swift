@@ -133,7 +133,7 @@ actor ToolSyncCoordinator {
                     try await self.runGeneration(generation: generation, deadline: deadline, operation: operation)
                 }
             } catch {
-                await self.finishGeneration(generation: generation, result: .failure(error))
+                self.finishGeneration(generation: generation, result: .failure(error))
             }
         }
     }
@@ -222,7 +222,7 @@ actor ToolSyncCoordinator {
             } catch {
                 return
             }
-            await self.expireWaiter(id: id)
+            self.expireWaiter(id: id)
         }
         waiters[id] = Waiter(generation: generation, continuation: continuation, timeoutTask: timeoutTask)
     }
