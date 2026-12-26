@@ -1,10 +1,10 @@
-// swift-tools-version: 6.2
+// swift-tools-version: 6.4
 import PackageDescription
 
 let package = Package(
     name: "xcode-mcp-http-bridge",
     platforms: [
-        .macOS("15.0")
+        .macOS(.v27)
     ],
     products: [
         .executable(name: "xcode-mcp-http-bridge", targets: ["xcode-mcp-http-bridge"]),
