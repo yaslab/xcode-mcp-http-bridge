@@ -67,9 +67,11 @@ actor ToolSynchronizer {
     private let toolSyncTimeout: Duration
     private var registrations: [String: Server.ToolRegistration] = [:]
     private var registeredTools: [String: Tool] = [:]
-    private var syncing = false
-    private var syncPending = false
-    private var syncWaiters: [CheckedContinuation<Void, any Error>] = []
+    /// 同期の同時実行抑制・再実行・待機者通知と絶対deadlineの管理。
+    private let coordinator = ToolSyncCoordinator()
+    /// 実行を開始した最新の同期世代。deadline超過で置き換わった
+    /// 旧世代の処理が後から登録を書き換えないよう照合する。
+    private var latestSyncGeneration = 0
 
     init(server: Server, upstream: UpstreamConnection, invoker: ToolInvoker, toolFilter: ToolFilter, audit: AuditLog, toolSyncTimeout: Duration) {
         self.server = server
@@ -82,47 +84,28 @@ actor ToolSynchronizer {
 
     /// 上流の tools/list を全ページ取得し、HTTP側の登録を同期する。
     /// 追加・置換はSDKが list_changed 通知を送る。消えたツールは登録解除する。
+    ///
+    /// 実行中に届いた再同期要求は再実行としてまとめられ、再実行を
+    /// 含めた全体が世代開始時の絶対deadline内に収まる（list_changed が
+    /// 連続しても初期化の制限時間を超えない）。失敗は待機者にも伝える
+    /// （初回同期が失敗したのにツール空のセッションが始まるのを防ぐ）。
     func sync(timeout: Duration? = nil) async throws {
         let timeout = timeout ?? toolSyncTimeout
-        // list_changed が連続しても同期を重ねない。実行中なら、完了後にもう一度
-        // 回すよう予約し、その同期（再実行分を含む）の完了まで待つ。
-        // 失敗は待機者にも伝える（初回同期が失敗したのにツール空の
-        // セッションが始まるのを防ぐ）。
-        if syncing {
-            syncPending = true
-            try await withCheckedThrowingContinuation { syncWaiters.append($0) }
-            return
+        try await coordinator.sync(timeout: timeout) { [self] remaining, generation in
+            try await self.syncOnce(timeout: remaining, generation: generation)
         }
-        syncing = true
-        var failure: (any Error)?
-        repeat {
-            syncPending = false
-            do {
-                try await syncOnce(timeout: timeout)
-                failure = nil
-            } catch {
-                failure = error
-                // 予約があれば、失敗後でも1回は再実行する。
-                if !syncPending { break }
-            }
-        } while syncPending
-        syncing = false
-        let waiters = syncWaiters
-        syncWaiters = []
-        for waiter in waiters {
-            if let failure {
-                waiter.resume(throwing: failure)
-            } else {
-                waiter.resume()
-            }
-        }
-        if let failure { throw failure }
+    }
+
+    /// 待機者を解放し、以後の同期を拒否する。セッション終了時に呼ぶ。
+    func shutdown() async {
+        await coordinator.shutdown()
     }
 
     /// tools/list の最大ページ数。cursor が進まない上流で無限に回るのを防ぐ。
     static let maxToolListPages = 100
 
-    private func syncOnce(timeout: Duration) async throws {
+    private func syncOnce(timeout: Duration, generation: Int) async throws {
+        latestSyncGeneration = max(latestSyncGeneration, generation)
         var tools: [Tool] = []
         var cursor: String? = nil
         var seenCursors: Set<String> = []
@@ -153,6 +136,8 @@ actor ToolSynchronizer {
             throw ToolSyncError.tooManyPages(limit: Self.maxToolListPages)
         }
 
+        try checkCurrentGeneration(generation)
+
         // 許可されていないツールは登録しない（tools/list に出さない）。
         // list_changed での再同期でも同じ判定を適用する。
         let changes = ToolChanges.compute(current: registeredTools, upstreamTools: tools, filter: toolFilter)
@@ -162,17 +147,30 @@ actor ToolSynchronizer {
                 registrations.removeValue(forKey: name)
             }
             registeredTools.removeValue(forKey: name)
+            try checkCurrentGeneration(generation)
         }
 
         for tool in changes.upsertedTools {
             let invoker = self.invoker
             let toolName = tool.name
-            registeredTools[toolName] = tool
-            registrations[toolName] = await server.addTool(tool) { arguments, context in
+            let registration = await server.addTool(tool) { arguments, context in
                 try await invoker.invoke(toolName: toolName, arguments: arguments, context: context)
             }
+            // await の間に新世代へ置き換わっていたら、この登録は
+            // 取り消して新世代の差分計算に委ねる。
+            guard generation == latestSyncGeneration else {
+                await registration.remove()
+                throw CancellationError()
+            }
+            registeredTools[toolName] = tool
+            registrations[toolName] = registration
         }
+        try checkCurrentGeneration(generation)
         await audit.log(event: "tools_synced", fields: ["count": String(changes.allowedCount), "filteredOut": String(changes.filteredOutCount)])
+    }
+
+    private func checkCurrentGeneration(_ generation: Int) throws {
+        guard generation == latestSyncGeneration else { throw CancellationError() }
     }
 
     func observeToolListChanges() async {
@@ -181,6 +179,8 @@ actor ToolSynchronizer {
             guard let self else { return }
             do {
                 try await self.sync()
+            } catch is CancellationError {
+                // セッション終了に伴う打ち切りは失敗として記録しない。
             } catch {
                 await self.audit.log(
                     event: "tools_sync_failed", fields: ["error": String(describing: error)])

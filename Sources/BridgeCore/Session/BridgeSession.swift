@@ -88,6 +88,7 @@ public actor BridgeSession {
             if case ToolSyncError.timeout = error {
                 await audit.log(event: "session_initialization_timeout", fields: ["timeoutSeconds": String(initializationTimeout.components.seconds)])
             }
+            await synchronizer.shutdown()
             await upstream.close()
             throw error
         }
@@ -131,6 +132,8 @@ public actor BridgeSession {
     public func close(sessionID: String? = nil) async {
         guard !closed else { return }
         closed = true
+        // 同期の待機者を先に解放し、終了後に登録が書き換わらないようにする。
+        await synchronizer.shutdown()
         await server.stop()
         await upstream.close()
         await audit.log(
