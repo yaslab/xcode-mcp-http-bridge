@@ -96,3 +96,10 @@ swift test
 統合テストはモックstdio MCPサーバーを上流にして、HTTP側の initialize → tools/list → tools/call、
 パスマッピングの往復、2セッション目の拒否、Origin検証を確認する。
 Xcode実機（mcpbridge）との接続はmacOS上で別途確認が要る。
+
+## Mac実機確認・常駐・署名
+
+- 実機確認手順: [docs/mac-verification.md](docs/mac-verification.md)
+- 署名スクリプト: `scripts/sign.sh "<Developer ID Application証明書名>"`
+- launchd常駐テンプレート: [launchd/com.example.xcode-mcp-http-bridge.plist](launchd/com.example.xcode-mcp-http-bridge.plist)
+- CI: GitHub Actions（macOSランナーで build / test / release build）

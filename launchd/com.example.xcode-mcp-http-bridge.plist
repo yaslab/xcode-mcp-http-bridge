@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd 常駐用テンプレート（LaunchAgent）。
+
+  使い方:
+    1. このファイルのパス（/Users/USER/...）を自分の環境に合わせて書き換える。
+       Label も自分のドメイン等に合わせて変えてよい。
+    2. ~/Library/LaunchAgents/ にコピーする。
+    3. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.xcode-mcp-http-bridge.plist
+    4. 止めるとき: launchctl bootout gui/$(id -u)/com.example.xcode-mcp-http-bridge
+
+  注意:
+    - ProgramArguments のバイナリは署名済みのものを指すこと
+      （ヘッドレスモードの恒常許可は署名済みエージェントが条件）。
+    - 設定ファイルの auditLogPath とは別に、標準出力・標準エラーも
+      ログファイルへ逃がしている。
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.xcode-mcp-http-bridge</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/USER/Developer/xcode-mcp-http-bridge/.build/release/xcode-mcp-http-bridge</string>
+		<string>--config</string>
+		<string>/Users/USER/.config/xcode-mcp-http-bridge/config.json</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>/Users/USER/Library/Logs/xcode-mcp-http-bridge.stdout.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/USER/Library/Logs/xcode-mcp-http-bridge.stderr.log</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+</dict>
+</plist>
