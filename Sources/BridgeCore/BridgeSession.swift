@@ -1,13 +1,12 @@
 import Foundation
 import MCP
-import Synchronization
 
 /// HTTPセッション1つ分。HTTP側 `Server` と上流 `Client` を結び、ツールを中継する。
 public actor BridgeSession {
     public let server: Server
     public let transport: StatefulHTTPServerTransport
     private let upstream: UpstreamConnection
-    private let mapper: PathMapper
+    private let invoker: ToolInvoker
     private let toolFilter: ToolFilter
     private let audit: AuditLog
     /// tools/list 同期全体の上限時間。初回は初期化全体の残り時間で短縮される。
@@ -18,34 +17,26 @@ public actor BridgeSession {
     private var syncPending = false
     private var syncWaiters: [CheckedContinuation<Void, any Error>] = []
     private var closed = false
-    /// 進捗通知の引き当て。上流用トークン → 下流の HandlerContext。
-    private var progressContexts: [ProgressToken: Server.HandlerContext] = [:]
-    /// 実行中ツール数。ルーターの回収判定を await なしで行うためMutexで守る。
-    private let runningToolCounter = RunningToolCounter()
-    /// 監査ログ用のセッションID（initialize 後にルーターが設定する）。
-    private let sessionIDBox = SessionIDBox()
-    /// ツール完了時に lastUsed を更新するためのコールバック（ルーターが設定）。
-    private var onToolFinished: (@Sendable () async -> Void)?
 
     /// 実行中のツールがあるか。切断後も上流で動き続けるビルドを
     /// アイドル回収で殺さないため、ルーターが同期的に参照する。
-    public nonisolated var hasRunningToolCalls: Bool { runningToolCounter.count > 0 }
+    public nonisolated var hasRunningToolCalls: Bool { invoker.hasRunningToolCalls }
 
-    public nonisolated func setSessionID(_ id: String) { sessionIDBox.set(id) }
+    public nonisolated func setSessionID(_ id: String) { invoker.setSessionID(id) }
 
     public func setOnToolFinished(_ callback: @escaping @Sendable () async -> Void) {
-        onToolFinished = callback
+        invoker.setOnToolFinished(callback)
     }
 
     /// 上流の生存状態。`upstream` は不変で内部はMutexで守られるため、
     /// actorを経由せず同期的に読める（ルーターの削除判定をawaitなしで行うため）。
     public nonisolated var isUpstreamRunning: Bool { upstream.isRunning }
 
-    private init(server: Server, transport: StatefulHTTPServerTransport, upstream: UpstreamConnection, mapper: PathMapper, toolFilter: ToolFilter, audit: AuditLog, toolSyncTimeout: Duration) {
+    private init(server: Server, transport: StatefulHTTPServerTransport, upstream: UpstreamConnection, invoker: ToolInvoker, toolFilter: ToolFilter, audit: AuditLog, toolSyncTimeout: Duration) {
         self.server = server
         self.transport = transport
         self.upstream = upstream
-        self.mapper = mapper
+        self.invoker = invoker
         self.toolFilter = toolFilter
         self.audit = audit
         self.toolSyncTimeout = toolSyncTimeout
@@ -80,7 +71,8 @@ public actor BridgeSession {
                 SessionValidator(),
             ]
         )
-        let session = BridgeSession(server: server, transport: transport, upstream: upstream, mapper: mapper, toolFilter: config.toolFilter, audit: audit, toolSyncTimeout: initializationTimeout)
+        let invoker = ToolInvoker(upstream: upstream, mapper: mapper, audit: audit)
+        let session = BridgeSession(server: server, transport: transport, upstream: upstream, invoker: invoker, toolFilter: config.toolFilter, audit: audit, toolSyncTimeout: initializationTimeout)
         do {
             // ツール0件のまま開始しても tools/list が「メソッドなし」にならないよう、
             // ダミーを登録して既定ハンドラーを入れさせ、すぐ外す。
@@ -93,7 +85,7 @@ public actor BridgeSession {
             // 変更通知・進捗通知を取りこぼさないよう、ハンドラー登録を初回同期より先に行う。
             // 通知側が先に同期を始めた場合、syncTools() はその完了まで待つ。
             await session.observeToolListChanges()
-            await session.observeProgress()
+            await invoker.observeProgress()
             try await session.syncTools(timeout: max(remaining(), .zero))
             guard remaining() > .zero else { throw ToolSyncError.timeout }
             try await server.start(transport: transport)
@@ -192,88 +184,14 @@ public actor BridgeSession {
         }
 
         for tool in tools where registeredTools[tool.name] != tool {
-            let upstream = self.upstream
-            let mapper = self.mapper
-            let audit = self.audit
+            let invoker = self.invoker
             let toolName = tool.name
             registeredTools[toolName] = tool
-            let counter = runningToolCounter
-            let sessionIDBox = sessionIDBox
-            registrations[toolName] = await server.addTool(tool) { [weak self] arguments, context in
-                let mappedArguments = arguments.mapValues { mapper.mapValueToHost($0) }
-                let started = Date()
-                let callID = UUID().uuidString
-                var auditFields: [String: String] = ["tool": toolName, "call": callID, "requestID": String(describing: context.requestID)]
-                if let sessionID = sessionIDBox.get() { auditFields["session"] = sessionID }
-                await audit.log(event: "tool_call", fields: auditFields.merging(["arguments": Self.jsonString(mappedArguments)]) { $1 })
-                // 進捗通知の中継。下流のトークンをそのまま使わず、呼び出しごとに
-                // 上流用トークンを発行して引き当てる（衝突回避）。
-                var upstreamToken: ProgressToken?
-                if context.meta?.progressToken != nil {
-                    let token = ProgressToken.string("bridge-\(callID)")
-                    upstreamToken = token
-                    await self?.registerProgressContext(token, context: context)
-                }
-                counter.increment()
-                // 成功・キャンセル・エラー共通の終了処理。順序は従来どおり
-                // カウンタ減算 → 進捗引き当て解除 → 完了通知。
-                func finish() async {
-                    counter.decrement()
-                    if let upstreamToken { await self?.unregisterProgressContext(upstreamToken) }
-                    await self?.toolFinished()
-                }
-                do {
-                    let result = try await upstream.client.callTool(
-                        name: toolName, arguments: mappedArguments,
-                        meta: upstreamToken.map { Metadata(progressToken: $0) })
-                    await finish()
-                    await audit.log(
-                        event: "tool_result",
-                        fields: auditFields.merging(["isError": String(result.isError), "durationMs": String(Int(Date().timeIntervalSince(started) * 1000))]) { $1 }
-                    )
-                    return mapper.mapResultToContainer(result, toolName: toolName)
-                } catch is CancellationError {
-                    await finish()
-                    await audit.log(event: "tool_cancelled", fields: auditFields.merging(["durationMs": String(Int(Date().timeIntervalSince(started) * 1000))]) { $1 })
-                    throw CancellationError()
-                } catch {
-                    await finish()
-                    await audit.log(
-                        event: "tool_error",
-                        fields: auditFields.merging(["error": String(describing: error), "durationMs": String(Int(Date().timeIntervalSince(started) * 1000))]) { $1 }
-                    )
-                    throw mapper.mapErrorToContainer(error)
-                }
+            registrations[toolName] = await server.addTool(tool) { arguments, context in
+                try await invoker.invoke(toolName: toolName, arguments: arguments, context: context)
             }
         }
         await audit.log(event: "tools_synced", fields: ["count": String(tools.count), "filteredOut": String(upstreamCount - tools.count)])
-    }
-
-    private func registerProgressContext(_ token: ProgressToken, context: Server.HandlerContext) {
-        progressContexts[token] = context
-    }
-
-    private func unregisterProgressContext(_ token: ProgressToken) {
-        progressContexts.removeValue(forKey: token)
-    }
-
-    private func toolFinished() async {
-        await onToolFinished?()
-    }
-
-    /// 上流の進捗通知を、発行したトークンで引き当てて下流へ送る。
-    private func observeProgress() async {
-        await upstream.client.addNotificationHandler(for: ProgressNotification.self) {
-            [weak self] message in
-            guard let self else { return }
-            await self.forwardProgress(message.params)
-        }
-    }
-
-    private func forwardProgress(_ params: ProgressNotification.Parameters) async {
-        guard let context = progressContexts[params.progressToken] else { return }
-        let message = params.message.map { mapper.mapTextToContainer($0) }
-        try? await context.reportProgress(params.progress, total: params.total, message: message)
     }
 
     private func observeToolListChanges() async {
@@ -294,7 +212,7 @@ public actor BridgeSession {
         // エラーになるが、監査ログに残すためここで明示的に弾く。
         if request.method == "POST", let denied = Self.deniedToolCall(request.body, filter: toolFilter) {
             var fields = ["tool": denied.name, "call": UUID().uuidString]
-            if let sessionID = sessionIDBox.get() { fields["session"] = sessionID }
+            if let sessionID = invoker.sessionID { fields["session"] = sessionID }
             if let id = denied.id { fields["requestID"] = String(describing: id) }
             await audit.log(event: "tool_denied", fields: fields)
             return .error(statusCode: 200, .invalidParams("Tool not allowed: \(denied.name)"), id: denied.id)
@@ -333,21 +251,6 @@ public actor BridgeSession {
             fields: sessionID.map { ["session": $0] } ?? [:])
     }
 
-    private static func jsonString(_ arguments: [String: Value]) -> String {
-        guard let data = try? JSONEncoder().encode(arguments),
-            let string = String(data: data, encoding: .utf8)
-        else { return "{}" }
-        return string
-    }
-}
-
-/// 実行中ツール数のカウンタ。ルーターが同期的に読むためMutexで守る。
-final class RunningToolCounter: Sendable {
-    private let value = Mutex(0)
-
-    var count: Int { value.withLock { $0 } }
-    func increment() { value.withLock { $0 += 1 } }
-    func decrement() { value.withLock { $0 = max(0, $0 - 1) } }
 }
 
 /// ツール同期の失敗。初期化時はセッション開始失敗として扱う。
@@ -366,12 +269,4 @@ enum ToolSyncError: Error, CustomStringConvertible {
             return "tools/list のページ数が上限（\(limit)）を超えました"
         }
     }
-}
-
-/// セッションIDの受け渡し用ホルダ（監査ログ用）。
-final class SessionIDBox: Sendable {
-    private let value = Mutex<String?>(nil)
-
-    func set(_ id: String) { value.withLock { $0 = id } }
-    func get() -> String? { value.withLock { $0 } }
 }
