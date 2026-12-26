@@ -22,8 +22,8 @@ struct FileAuditSinkTests {
     @Test func rotationMovesToPreviousGeneration() throws {
         let path = temporaryPath()
         defer {
-            try? FileManager.default.removeItem(atPath: path)
-            try? FileManager.default.removeItem(atPath: path + ".1")
+            removeTemporaryFile(path)
+            removeTemporaryFile(path + ".1")
         }
         var sink = try #require(FileAuditSink(path: path, maxFileSize: 100, operations: .init()))
         for index in 0..<10 {
@@ -45,8 +45,8 @@ struct FileAuditSinkTests {
     @Test func rotationMoveFailureKeepsExistingLog() throws {
         let path = temporaryPath()
         defer {
-            try? FileManager.default.removeItem(atPath: path)
-            try? FileManager.default.removeItem(atPath: path + ".1")
+            removeTemporaryFile(path)
+            removeTemporaryFile(path + ".1")
         }
         struct MoveError: Error {}
         var operations = FileAuditSink.FileOperations()
@@ -68,8 +68,8 @@ struct FileAuditSinkTests {
     @Test func rotationMoveFailureKeepsPreviousGeneration() throws {
         let path = temporaryPath()
         defer {
-            try? FileManager.default.removeItem(atPath: path)
-            try? FileManager.default.removeItem(atPath: path + ".1")
+            removeTemporaryFile(path)
+            removeTemporaryFile(path + ".1")
         }
         // 前世代が既にある状態で、退避（アトミック置換）に失敗させる。
         try Data("previous\n".utf8).write(to: URL(fileURLWithPath: path + ".1"))
@@ -92,8 +92,8 @@ struct FileAuditSinkTests {
     @Test func rotationReplacesExistingPreviousGeneration() throws {
         let path = temporaryPath()
         defer {
-            try? FileManager.default.removeItem(atPath: path)
-            try? FileManager.default.removeItem(atPath: path + ".1")
+            removeTemporaryFile(path)
+            removeTemporaryFile(path + ".1")
         }
         // 前世代が既にある状態で正常にローテーションさせる。
         try Data("stale\n".utf8).write(to: URL(fileURLWithPath: path + ".1"))
@@ -115,8 +115,8 @@ struct FileAuditSinkTests {
     @Test func rotationRetryAfterFailureSucceeds() throws {
         let path = temporaryPath()
         defer {
-            try? FileManager.default.removeItem(atPath: path)
-            try? FileManager.default.removeItem(atPath: path + ".1")
+            removeTemporaryFile(path)
+            removeTemporaryFile(path + ".1")
         }
         try Data("previous\n".utf8).write(to: URL(fileURLWithPath: path + ".1"))
         struct MoveError: Error {}
@@ -154,8 +154,8 @@ struct FileAuditSinkTests {
     @Test func rotationCreateFailureFallsBackToStderr() throws {
         let path = temporaryPath()
         defer {
-            try? FileManager.default.removeItem(atPath: path)
-            try? FileManager.default.removeItem(atPath: path + ".1")
+            removeTemporaryFile(path)
+            removeTemporaryFile(path + ".1")
         }
         var operations = FileAuditSink.FileOperations()
         // 初回作成は成功させ、ローテーション後の作成だけ失敗させる。
@@ -179,7 +179,7 @@ struct FileAuditSinkTests {
 
     @Test func appendsToExistingFileAndTightensPermissions() throws {
         let path = temporaryPath()
-        defer { try? FileManager.default.removeItem(atPath: path) }
+        defer { removeTemporaryFile(path) }
         try Data("existing\n".utf8).write(to: URL(fileURLWithPath: path))
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
         var sink = try #require(FileAuditSink(path: path, maxFileSize: 1 << 20, operations: .init()))

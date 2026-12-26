@@ -24,7 +24,7 @@ extension BridgeIntegrationTests {
         }
         @Test func shutdownDuringInitializeLeavesNoSession() async throws {
             let pidFile = NSTemporaryDirectory() + "bridge-pid-\(UUID().uuidString)"
-            defer { try? FileManager.default.removeItem(atPath: pidFile) }
+            defer { removeTemporaryFile(pidFile) }
             let router = try makeRouter(
                 upstreamEnvironment: ["MOCK_DELAY_LIST_TOOLS_SECONDS": "30", "MOCK_PID_FILE": pidFile],
                 initializationTimeout: .seconds(60))

@@ -32,7 +32,7 @@ extension BridgeIntegrationTests {
         }
         @Test func massiveStderrDoesNotBlockToolCalls() async throws {
             let auditPath = NSTemporaryDirectory() + "bridge-stderr-\(UUID().uuidString).log"
-            defer { try? FileManager.default.removeItem(atPath: auditPath) }
+            defer { removeTemporaryFile(auditPath) }
             let router = try makeRouter(auditLogPath: auditPath)
             try await withStartedRouter(router) {
                 let sessionID = try await openSession(router)
@@ -51,6 +51,7 @@ extension BridgeIntegrationTests {
 
                 // 破棄・切り詰めが監査ログに残る。
                 try await waitUntil(timeoutSeconds: 10) {
+                    // ファイルがまだ無い間は空として再試行し、期限切れは waitUntil が検出するため無視してよい。
                     let contents = (try? String(contentsOfFile: auditPath, encoding: .utf8)) ?? ""
                     return contents.contains("upstream_stderr_dropped") || contents.contains("truncated")
                 }

@@ -53,7 +53,7 @@ struct StderrBufferTests {
 struct StderrLogForwarderTests {
     @Test func queueOverflowDropsAndReports() async throws {
         let path = NSTemporaryDirectory() + "bridge-stderr-\(UUID().uuidString).log"
-        defer { try? FileManager.default.removeItem(atPath: path) }
+        defer { removeTemporaryFile(path) }
         let audit = AuditLog(path: path)
         let forwarder = StderrLogForwarder(audit: audit, capacity: 4)
         for index in 0..<200 {
@@ -65,6 +65,7 @@ struct StderrLogForwarderTests {
         let deadline = Date().addingTimeInterval(5)
         var contents = ""
         while Date() < deadline {
+            // ファイルがまだ無い間は空として再試行し、期限切れは後段の #expect で検出するため無視してよい。
             contents = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
             if contents.contains("upstream_stderr_dropped") { break }
             try await Task.sleep(for: .milliseconds(50))

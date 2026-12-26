@@ -129,6 +129,7 @@ struct TimeoutRaceTests {
         await #expect(throws: TestError.timeout) {
             try await withTimeout(.milliseconds(50), error: TestError.timeout) {
                 await withTaskCancellationHandler {
+                    // タイムアウトでキャンセルされることが検証対象のため、キャンセルエラーは無視してよい。
                     try? await Task.sleep(for: .seconds(60))
                 } onCancel: {
                     operationCancelled.withLock { $0 = true }

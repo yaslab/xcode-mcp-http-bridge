@@ -74,6 +74,7 @@ extension BridgeIntegrationTests {
                 var listBody = ""
                 try await waitUntil {
                     let listResponse = await self.post(router, body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#, sessionID: sessionID)
+                    // 取得失敗時は空として再試行し、期限切れは後段の #expect で検出するため無視してよい。
                     listBody = (try? await Self.collectMessages(listResponse))?.joined(separator: "\n") ?? ""
                     return listBody.contains("dynamic_tool")
                 }

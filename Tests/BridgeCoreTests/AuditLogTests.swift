@@ -36,7 +36,7 @@ struct AuditLogTests {
         let long = String(repeating: "x", count: AuditLog.maxFieldLength + 10)
         #expect(AuditLog.truncate(long).contains("truncated"))
         let path = NSTemporaryDirectory() + "bridge-audit-test-\(UUID().uuidString).log"
-        defer { try? FileManager.default.removeItem(atPath: path) }
+        defer { removeTemporaryFile(path) }
         let audit = AuditLog(path: path)
         await audit.log(event: "test", fields: ["value": long])
         let attributes = try FileManager.default.attributesOfItem(atPath: path)

@@ -29,8 +29,10 @@ extension BridgeIntegrationTests {
                 // 一定時間だけ待って打ち切る。
                 let dieResponse = await post(router, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"die","arguments":{}}}"#, sessionID: sessionID)
                 _ = await withTaskGroup(of: [String].self) { group in
+                    // 上流死で応答がエラーになるのは想定内。待つことが目的で結果は使わないため無視してよい。
                     group.addTask { (try? await Self.collectMessages(dieResponse)) ?? [] }
                     group.addTask {
+                        // 先に終わった側で打ち切るためのタイマー。キャンセルで起こされるのは想定内のため無視してよい。
                         try? await Task.sleep(for: .seconds(3))
                         return []
                     }
@@ -107,8 +109,10 @@ extension BridgeIntegrationTests {
                 // 片方の上流を落とす
                 let dieResponse = await post(router, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"die","arguments":{}}}"#, sessionID: dying)
                 _ = await withTaskGroup(of: [String].self) { group in
+                    // 上流死で応答がエラーになるのは想定内。待つことが目的で結果は使わないため無視してよい。
                     group.addTask { (try? await Self.collectMessages(dieResponse)) ?? [] }
                     group.addTask {
+                        // 先に終わった側で打ち切るためのタイマー。キャンセルで起こされるのは想定内のため無視してよい。
                         try? await Task.sleep(for: .seconds(3))
                         return []
                     }
@@ -178,8 +182,10 @@ extension BridgeIntegrationTests {
 
                 let dieResponse = await post(router, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"die","arguments":{}}}"#, sessionID: sessionID)
                 _ = await withTaskGroup(of: [String].self) { group in
+                    // 上流死で応答がエラーになるのは想定内。待つことが目的で結果は使わないため無視してよい。
                     group.addTask { (try? await Self.collectMessages(dieResponse)) ?? [] }
                     group.addTask {
+                        // 先に終わった側で打ち切るためのタイマー。キャンセルで起こされるのは想定内のため無視してよい。
                         try? await Task.sleep(for: .seconds(3))
                         return []
                     }

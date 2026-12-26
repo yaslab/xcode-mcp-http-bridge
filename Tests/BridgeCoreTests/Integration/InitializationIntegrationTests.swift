@@ -101,8 +101,8 @@ extension BridgeIntegrationTests {
             let marker = NSTemporaryDirectory() + "bridge-hang-\(UUID().uuidString)"
             let pidFile = NSTemporaryDirectory() + "bridge-pid-\(UUID().uuidString)"
             defer {
-                try? FileManager.default.removeItem(atPath: marker)
-                try? FileManager.default.removeItem(atPath: pidFile)
+                removeTemporaryFile(marker)
+                removeTemporaryFile(pidFile)
             }
             let router = try makeRouter(
                 maxSessions: 1,
