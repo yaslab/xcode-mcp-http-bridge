@@ -26,7 +26,8 @@ let package = Package(
         .product(name: "MCP", package: "swift-sdk"),
         .product(name: "SystemPackage", package: "swift-system"),
         .product(name: "Subprocess", package: "swift-subprocess"),
-      ]
+      ],
+      swiftSettings: [.enableUpcomingFeature("ApproachableConcurrency")]
     ),
     .executableTarget(
       name: "xcode-mcp-http-bridge",
@@ -36,20 +37,23 @@ let package = Package(
         .product(name: "Hummingbird", package: "hummingbird"),
         .product(name: "HTTPTypes", package: "swift-http-types"),
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
-      ]
+      ],
+      swiftSettings: [.enableUpcomingFeature("ApproachableConcurrency")]
     ),
     .executableTarget(
       name: "MockMCPServer",
       dependencies: [
         .product(name: "MCP", package: "swift-sdk")
-      ]
+      ],
+      swiftSettings: [.enableUpcomingFeature("ApproachableConcurrency")]
     ),
     .testTarget(
       name: "BridgeCoreTests",
       dependencies: [
         "BridgeCore",
         .product(name: "MCP", package: "swift-sdk"),
-      ]
+      ],
+      swiftSettings: [.enableUpcomingFeature("ApproachableConcurrency")]
     ),
   ]
 )
