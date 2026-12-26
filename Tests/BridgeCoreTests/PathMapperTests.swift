@@ -292,17 +292,4 @@ struct PathMapperReviewTests {
         #expect(config.isLoopbackListenHost)
     }
 
-    @Test func auditTruncateAndPermissions() async throws {
-        #expect(AuditLog.truncate("abc") == "abc")
-        let long = String(repeating: "x", count: AuditLog.maxFieldLength + 10)
-        #expect(AuditLog.truncate(long).contains("truncated"))
-        let path = NSTemporaryDirectory() + "bridge-audit-test-\(UUID().uuidString).log"
-        defer { try? FileManager.default.removeItem(atPath: path) }
-        let audit = AuditLog(path: path)
-        await audit.log(event: "test", fields: ["value": long])
-        let attributes = try FileManager.default.attributesOfItem(atPath: path)
-        #expect(attributes[.posixPermissions] as? Int == 0o600)
-        let contents = try String(contentsOfFile: path, encoding: .utf8)
-        #expect(contents.contains("truncated"))
-    }
 }

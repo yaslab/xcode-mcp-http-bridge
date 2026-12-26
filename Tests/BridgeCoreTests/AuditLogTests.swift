@@ -4,109 +4,63 @@ import Testing
 
 @testable import BridgeCore
 
+/// イベント生成（切り詰め・JSON形式・出力順序）のテスト。
+/// ファイル出力とローテーションは FileAuditSinkTests で確認する。
 struct AuditLogTests {
-    private func temporaryPath() -> String {
-        NSTemporaryDirectory() + "bridge-audit-\(UUID().uuidString).log"
-    }
-
-    private func contents(_ path: String) throws -> String {
-        try String(contentsOfFile: path, encoding: .utf8)
-    }
-
-    @Test func rotationMovesToPreviousGeneration() async throws {
-        let path = temporaryPath()
-        defer {
-            try? FileManager.default.removeItem(atPath: path)
-            try? FileManager.default.removeItem(atPath: path + ".1")
-        }
-        let audit = AuditLog(path: path, maxFileSize: 300, operations: .init())
-        for index in 0..<10 {
+    @Test func eventGenerationFormatAndOrder() async throws {
+        let box = RecordedLines()
+        let audit = AuditLog(sink: RecordingSink(box: box))
+        for index in 0..<3 {
             await audit.log(event: "entry", fields: ["index": String(index)])
         }
-        // ローテーションで前世代が残り、現行ファイルは0600。
-        #expect(FileManager.default.fileExists(atPath: path + ".1"))
+        let lines = box.lines
+        #expect(lines.count == 3)
+        for (index, line) in lines.enumerated() {
+            #expect(line.hasSuffix("\n"))
+            // sortedKeys のため event < index < ts の順に並ぶ（形式不変の確認）。
+            let eventRange = try #require(line.range(of: "\"event\":\"entry\""))
+            let indexRange = try #require(line.range(of: "\"index\":\"\(index)\""))
+            let tsRange = try #require(line.range(of: "\"ts\":\""))
+            #expect(eventRange.lowerBound < indexRange.lowerBound)
+            #expect(indexRange.lowerBound < tsRange.lowerBound)
+            let object = try #require(
+                JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: String])
+            #expect(object["event"] == "entry")
+            #expect(object["index"] == String(index))
+            #expect(ISO8601DateFormatter().date(from: try #require(object["ts"])) != nil)
+        }
+    }
+
+    @Test func auditTruncateAndPermissions() async throws {
+        #expect(AuditLog.truncate("abc") == "abc")
+        let long = String(repeating: "x", count: AuditLog.maxFieldLength + 10)
+        #expect(AuditLog.truncate(long).contains("truncated"))
+        let path = NSTemporaryDirectory() + "bridge-audit-test-\(UUID().uuidString).log"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let audit = AuditLog(path: path)
+        await audit.log(event: "test", fields: ["value": long])
         let attributes = try FileManager.default.attributesOfItem(atPath: path)
         #expect(attributes[.posixPermissions] as? Int == 0o600)
-        let rotatedAttributes = try FileManager.default.attributesOfItem(atPath: path + ".1")
-        #expect(rotatedAttributes[.posixPermissions] as? Int == 0o600)
-        let all = try contents(path) + contents(path + ".1")
-        #expect(all.contains("\"index\":\"9\""))
-        let failures = await audit.rotationFailureCount
-        #expect(failures == 0)
-    }
-
-    @Test func rotationMoveFailureKeepsExistingLog() async throws {
-        let path = temporaryPath()
-        defer {
-            try? FileManager.default.removeItem(atPath: path)
-            try? FileManager.default.removeItem(atPath: path + ".1")
-        }
-        struct MoveError: Error {}
-        var operations = AuditLog.FileOperations()
-        operations.moveItem = { _, _ in throw MoveError() }
-        let audit = AuditLog(path: path, maxFileSize: 300, operations: operations)
-        for index in 0..<10 {
-            await audit.log(event: "entry", fields: ["index": String(index)])
-        }
-        // 退避に失敗しても既存ログは上書きされず、全件が元のファイルに残る。
-        let all = try contents(path)
-        for index in 0..<10 {
-            #expect(all.contains("\"index\":\"\(index)\""), "index \(index) が失われている")
-        }
-        #expect(!FileManager.default.fileExists(atPath: path + ".1"))
-        let failures = await audit.rotationFailureCount
-        #expect(failures >= 1)
-    }
-
-    @Test func rotationCreateFailureFallsBackToStderr() async throws {
-        let path = temporaryPath()
-        defer {
-            try? FileManager.default.removeItem(atPath: path)
-            try? FileManager.default.removeItem(atPath: path + ".1")
-        }
-        var operations = AuditLog.FileOperations()
-        // 初回作成は成功させ、ローテーション後の作成だけ失敗させる。
-        let counter = Counter()
-        operations.createFile = { path in
-            if counter.increment() == 1 {
-                return FileManager.default.createFile(
-                    atPath: path, contents: nil, attributes: [.posixPermissions: 0o600])
-            }
-            return false
-        }
-        let audit = AuditLog(path: path, maxFileSize: 300, operations: operations)
-        for index in 0..<10 {
-            await audit.log(event: "entry", fields: ["index": String(index)])
-        }
-        // 退避済みの前世代は残り、現行ファイルは作られていない。
-        #expect(FileManager.default.fileExists(atPath: path + ".1"))
-        #expect(!FileManager.default.fileExists(atPath: path))
-        let failures = await audit.rotationFailureCount
-        #expect(failures >= 1)
-    }
-
-    @Test func writeFailureDoesNotAdvanceBytesWritten() async throws {
-        // /dev/full は書き込みが必ず ENOSPC で失敗する。
-        guard FileManager.default.fileExists(atPath: "/dev/full") else {
-            try Test.cancel("/dev/full がありません")
-        }
-        let audit = AuditLog(path: "/dev/full", maxFileSize: 1 << 20, operations: .init())
-        await audit.log(event: "entry", fields: ["index": "0"])
-        let failures = await audit.writeFailureCount
-        #expect(failures == 1)
-        let bytes = await audit.currentBytesWritten
-        #expect(bytes == 0)
+        let contents = try String(contentsOfFile: path, encoding: .utf8)
+        #expect(contents.contains("truncated"))
     }
 }
 
-/// テスト用の単純なカウンタ。
-private final class Counter: Sendable {
-    private let value = Mutex(0)
+/// 記録用 sink の共有箱。sink は値型のため、記録先だけ参照型で持つ。
+private final class RecordedLines: Sendable {
+    private let storage = Mutex<[String]>([])
 
-    func increment() -> Int {
-        value.withLock {
-            $0 += 1
-            return $0
-        }
+    var lines: [String] { storage.withLock { $0 } }
+
+    func append(_ line: String) {
+        storage.withLock { $0.append(line) }
+    }
+}
+
+private struct RecordingSink: AuditSink {
+    let box: RecordedLines
+
+    mutating func write(_ data: Data) {
+        box.append(String(decoding: data, as: UTF8.self))
     }
 }
