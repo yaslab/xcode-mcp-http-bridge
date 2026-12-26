@@ -1,10 +1,6 @@
 import Foundation
-#if canImport(Darwin)
-    import Darwin
-#elseif canImport(Glibc)
-    import Glibc
-#endif
 import MCP
+import Subprocess
 #if canImport(System)
     import System
 #else
@@ -13,23 +9,31 @@ import MCP
 
 /// 上流の stdio MCPサーバー（`xcrun mcpbridge`）への接続。
 ///
-/// 子プロセスを起動し、パイプを `StdioTransport` に渡してSDKの `Client` で接続する。
+/// swift-subprocess で子プロセスを起動し、パイプのファイルディスクリプタを
+/// `StdioTransport` に渡してSDKの `Client` で接続する。
 /// stderrはstdoutパイプに混ぜず、読み捨てつつ監査ログへ流す（詰まると子が止まるため）。
 public final class UpstreamConnection: @unchecked Sendable {
     public let client: Client
-    private let process: Process
-    private let toUpstream: Pipe
-    private let fromUpstream: Pipe
-    private let stderrPipe: Pipe
+    private let runTask: Task<Void, Never>
+    private let toUpstreamWrite: FileDescriptor
+    private let fromUpstreamRead: FileDescriptor
+    private let stderrRead: FileDescriptor
     private let lock = NSLock()
     private var closed = false
+    private var running = true
 
-    private init(client: Client, process: Process, toUpstream: Pipe, fromUpstream: Pipe, stderrPipe: Pipe) {
+    private init(
+        client: Client,
+        runTask: Task<Void, Never>,
+        toUpstreamWrite: FileDescriptor,
+        fromUpstreamRead: FileDescriptor,
+        stderrRead: FileDescriptor
+    ) {
         self.client = client
-        self.process = process
-        self.toUpstream = toUpstream
-        self.fromUpstream = fromUpstream
-        self.stderrPipe = stderrPipe
+        self.runTask = runTask
+        self.toUpstreamWrite = toUpstreamWrite
+        self.fromUpstreamRead = fromUpstreamRead
+        self.stderrRead = stderrRead
     }
 
     /// 環境変数で素通しするキー（対象Xcodeの指定・安定セッションID）。
@@ -37,26 +41,32 @@ public final class UpstreamConnection: @unchecked Sendable {
 
     public static func connect(config: BridgeConfig, audit: AuditLog) async throws -> UpstreamConnection {
         let command = config.upstreamCommand
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: command[0])
-        process.arguments = Array(command.dropFirst())
 
+        // 子プロセスの stdin/stdout/stderr と親側を結ぶパイプ。
+        // 子側の端は swift-subprocess に渡し、起動後に閉じさせる。
+        // 親側の端は StdioTransport と stderr 読み捨てに使う。
+        let toUpstream = try FileDescriptor.pipe()
+        let fromUpstream = try FileDescriptor.pipe()
+        let stderrPipe = try FileDescriptor.pipe()
+
+        var platformOptions = PlatformOptions()
+        // キャンセル時に SIGTERM → 5秒猶予 → SIGKILL の順で終わらせる。
+        platformOptions.teardownSequence = [
+            .gracefulShutDown(allowedDurationToNextStep: .seconds(5))
+        ]
         // 親プロセスの環境変数を引き継ぐため、passthroughEnvironmentKeys は
         // そのまま上流へ渡る。設定側の upstreamEnvironment が優先される。
-        var environment = ProcessInfo.processInfo.environment
-        for (key, value) in config.upstreamEnvironment {
-            environment[key] = value
-        }
-        process.environment = environment
-
-        let toUpstream = Pipe()
-        let fromUpstream = Pipe()
-        let stderrPipe = Pipe()
-        process.standardInput = toUpstream
-        process.standardOutput = fromUpstream
-        process.standardError = stderrPipe
-
-        try process.run()
+        let overrides = Dictionary(
+            uniqueKeysWithValues: config.upstreamEnvironment.map {
+                (Environment.Key(stringLiteral: $0.key), Optional($0.value))
+            }
+        )
+        let configuration = Configuration(
+            executable: .path(FilePath(command[0])),
+            arguments: Arguments(Array(command.dropFirst())),
+            environment: Environment.inherit.updating(overrides),
+            platformOptions: platformOptions
+        )
 
         // mcpbridge相手に server/discover プローブを送らないよう handshake 固定にする。
         let client = Client(
@@ -65,14 +75,43 @@ public final class UpstreamConnection: @unchecked Sendable {
             configuration: Client.Configuration(protocolMode: .handshake)
         )
         let transport = StdioTransport(
-            input: FileDescriptor(rawValue: fromUpstream.fileHandleForReading.fileDescriptor),
-            output: FileDescriptor(rawValue: toUpstream.fileHandleForWriting.fileDescriptor)
+            input: fromUpstream.readEnd,
+            output: toUpstream.writeEnd
         )
 
+        // run は子プロセスが終わるまで戻らない。body はキャンセルされるまで待ち、
+        // キャンセルが teardownSequence（SIGTERM→猶予→SIGKILL）を起動する。
+        let state = RunState()
+        let runTask = Task {
+            do {
+                _ = try await Subprocess.run(
+                    configuration,
+                    input: .fileDescriptor(toUpstream.readEnd, closeAfterSpawningProcess: true),
+                    output: .fileDescriptor(fromUpstream.writeEnd, closeAfterSpawningProcess: true),
+                    error: .fileDescriptor(stderrPipe.writeEnd, closeAfterSpawningProcess: true)
+                ) { _ in
+                    // body が戻っても run は子プロセスの終了まで待つ。
+                    // キャンセル時は teardownSequence が子を終わらせる。
+                }
+            } catch {
+                if !Task.isCancelled {
+                    await audit.log(
+                        event: "upstream_spawn_failed",
+                        fields: ["error": String(describing: error)]
+                    )
+                }
+            }
+            state.markFinished()
+        }
+
         let connection = UpstreamConnection(
-            client: client, process: process,
-            toUpstream: toUpstream, fromUpstream: fromUpstream, stderrPipe: stderrPipe
+            client: client,
+            runTask: runTask,
+            toUpstreamWrite: toUpstream.writeEnd,
+            fromUpstreamRead: fromUpstream.readEnd,
+            stderrRead: stderrPipe.readEnd
         )
+        state.connection = connection
         connection.startDrainingStderr(audit: audit)
 
         do {
@@ -96,12 +135,15 @@ public final class UpstreamConnection: @unchecked Sendable {
     private func startDrainingStderr(audit: AuditLog) {
         // FileHandle.bytes はLinuxに無いため readabilityHandler で読む。
         // 行単位に区切って監査ログへ流し、パイプ詰まりで子を止めない。
-        let handle = stderrPipe.fileHandleForReading
+        let handle = FileHandle(fileDescriptor: stderrRead.rawValue, closeOnDealloc: false)
         let buffer = StderrBuffer()
         handle.readabilityHandler = { handle in
             let data = handle.availableData
             if data.isEmpty {
                 handle.readabilityHandler = nil
+                // stderr の EOF は子プロセス終了の合図。run の body は
+                // キャンセルまで待つため、ここで終了を記録する。
+                self.markFinished()
                 if let line = buffer.flush() {
                     Task { await audit.log(event: "upstream_stderr", fields: ["line": line]) }
                 }
@@ -113,10 +155,17 @@ public final class UpstreamConnection: @unchecked Sendable {
         }
     }
 
-    public var isRunning: Bool { process.isRunning }
+    public var isRunning: Bool {
+        lock.withLock { running }
+    }
 
-    /// 冪等。disconnect → stdinを閉じる → SIGTERM → 猶予後にSIGKILL、の順で
-    /// 子プロセスを確実に終わらせ、ゾンビを残さない。
+    fileprivate func markFinished() {
+        lock.withLock { running = false }
+    }
+
+    /// 冪等。disconnect → stdinを閉じる → キャンセルで teardown
+    /// （SIGTERM → 5秒猶予 → SIGKILL）を起動し、子プロセスの終了を待つ。
+    /// swift-subprocess が wait するためゾンビは残らない。
     public func close() async {
         let firstClose = lock.withLock {
             if closed { return false }
@@ -126,20 +175,18 @@ public final class UpstreamConnection: @unchecked Sendable {
         guard firstClose else { return }
 
         await client.disconnect()
-        try? toUpstream.fileHandleForWriting.close()
-        if process.isRunning {
-            process.terminate()
-            for _ in 0..<50 where process.isRunning {
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            if process.isRunning {
-                kill(process.processIdentifier, SIGKILL)
-            }
-        }
-        process.waitUntilExit()
-        try? fromUpstream.fileHandleForReading.close()
-        try? stderrPipe.fileHandleForReading.close()
+        try? toUpstreamWrite.close()
+        runTask.cancel()
+        await runTask.value
+        try? fromUpstreamRead.close()
+        try? stderrRead.close()
     }
+}
+
+/// runTask 完了を接続へ伝えるための弱参照ホルダ。
+private final class RunState: @unchecked Sendable {
+    weak var connection: UpstreamConnection?
+    func markFinished() { connection?.markFinished() }
 }
 
 public enum UpstreamError: Error, CustomStringConvertible {
@@ -152,7 +199,6 @@ public enum UpstreamError: Error, CustomStringConvertible {
         }
     }
 }
-
 
 /// stderr の行バッファ。readabilityHandler は任意のキューから呼ばれるためロックで守る。
 private final class StderrBuffer: @unchecked Sendable {
