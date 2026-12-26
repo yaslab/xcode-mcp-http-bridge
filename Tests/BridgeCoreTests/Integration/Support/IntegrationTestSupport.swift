@@ -33,7 +33,8 @@ extension IntegrationTestSupport {
         allowedTools: [String]? = nil, deniedTools: [String] = [], maxSessions: Int = 4,
         idleTimeoutSeconds: Int = 600, upstreamEnvironment: [String: String] = [:],
         upstreamCommand: [String]? = nil, initializationTimeout: Duration = .seconds(60),
-        auditLogPath: String? = nil, now: (@Sendable () -> ContinuousClock.Instant)? = nil
+        auditLogPath: String? = nil, now: (@Sendable () -> ContinuousClock.Instant)? = nil,
+        reaperInterval: Duration = .seconds(30)
     ) throws -> BridgeRouter {
         let config = BridgeConfig(
             port: 18765,
@@ -45,7 +46,7 @@ extension IntegrationTestSupport {
             allowedTools: allowedTools,
             deniedTools: deniedTools
         )
-        return BridgeRouter(config: config, audit: AuditLog(path: auditLogPath), initializationTimeout: initializationTimeout, now: now)
+        return BridgeRouter(config: config, audit: AuditLog(path: auditLogPath), initializationTimeout: initializationTimeout, now: now, reaperInterval: reaperInterval)
     }
 
     /// ルーターを開始し、本体の成否にかかわらず shutdown の完了まで待つ。

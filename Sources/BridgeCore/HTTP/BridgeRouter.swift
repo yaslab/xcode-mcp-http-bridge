@@ -24,15 +24,23 @@ public actor BridgeRouter {
     private let originValidator: BridgeOriginValidator
     private var registry = SessionRegistry<BridgeSession>()
     private var reaperTask: Task<Void, Never>?
+    /// アイドル回収の実行間隔。テストで短縮できるよう注入可能にする。
+    private let reaperInterval: Duration
     /// 初期化中タスクのハンドル。shutdown 時のキャンセルと完了待ちに使う。
     /// セッション枠の消費数（registry 側）とは別に保持する。
     private var startingTasks: [UUID: Task<MCP.HTTPResponse, Never>] = [:]
+    /// registry から外したセッションの終了タスク（監査＋close）。
+    /// 削除と同じ await のない区間で登録し、shutdown が完了まで待つ。
+    /// DELETE・回収の途中で shutdown が始まっても、上流プロセスが
+    /// 残ったまま shutdown が完了することはない。
+    private var closingTasks: [UUID: Task<Void, Never>] = [:]
     private var shutdownTask: Task<Void, Never>?
 
-    public init(config: BridgeConfig, audit: AuditLog, initializationTimeout: Duration = .seconds(60), now: (@Sendable () -> ContinuousClock.Instant)? = nil) {
+    public init(config: BridgeConfig, audit: AuditLog, initializationTimeout: Duration = .seconds(60), now: (@Sendable () -> ContinuousClock.Instant)? = nil, reaperInterval: Duration = .seconds(30)) {
         self.config = config
         self.audit = audit
         self.initializationTimeout = initializationTimeout
+        self.reaperInterval = reaperInterval
         let clock = self.clock
         self.now = now ?? { clock.now }
         self.originValidator = BridgeOriginValidator(
@@ -43,10 +51,13 @@ public actor BridgeRouter {
     var activeSessionCount: Int { registry.count }
 
     public func start() {
+        // 二重開始と shutdown 後の開始は無視する（回収タスクを増やさない）。
+        guard reaperTask == nil, shutdownTask == nil, !registry.isShuttingDown else { return }
+        let interval = reaperInterval
         reaperTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(for: .seconds(30))
+                    try await Task.sleep(for: interval)
                 } catch {
                     // キャンセルで起こされた場合は回収せずに終了する。
                     // sleep が投げるのは CancellationError のみ。
@@ -74,20 +85,77 @@ public actor BridgeRouter {
         // 初期化自体にもタイムアウトがあるため、待ちは有界。
         // 予約からタスク登録までは await がないため、ここで取りこぼさない。
         registry.beginShutdown()
-        let starting = Array(startingTasks.values)
         reaperTask?.cancel()
-        for task in starting {
-            task.cancel()
-        }
-        for task in starting {
-            _ = await task.value
-        }
-        let closing = registry.drainSessions()
-        // 上流が SIGTERM に応じないと1セッション約5秒かかるため並列に閉じる。
-        await withTaskGroup(of: Void.self) { group in
-            for entry in closing {
-                group.addTask { await entry.session.close(sessionID: entry.id) }
+        // 初期化タスク・回収タスク・終了タスクがすべて空になるまで繰り返す。
+        // 待機中に DELETE や回収、登録直後の initialize が新たに終了タスクを
+        // 登録しても、次周で拾って完了まで待つ。
+        while true {
+            // 登録済みセッションを取り除き、同じ await のない区間で
+            // 終了タスクへ登録する（close は並列に進む）。
+            let drained = registry.drainSessions()
+            registerClosingSessions(drained.map { (id: $0.id, session: $0.session, auditEvent: nil) })
+            let starting = startingTasks
+            let reaper = reaperTask
+            let closing = Array(closingTasks.values)
+            if starting.isEmpty, reaper == nil, closing.isEmpty {
+                return
             }
+            for task in starting.values {
+                task.cancel()
+            }
+            for (id, task) in starting {
+                _ = await task.value
+                // handle 側でも取り除くが、完了済みを次周で再び待たないよう
+                // ここでも取り除く（取り除きは冪等）。
+                startingTasks.removeValue(forKey: id)
+            }
+            if let reaper {
+                await reaper.value
+                if reaperTask != nil {
+                    reaperTask = nil
+                }
+            }
+            // 終了タスク同士は並列に進んでいるため、順に待っても全体は
+            // 最も遅い1件の時間で終わる。
+            for task in closing {
+                await task.value
+            }
+        }
+    }
+
+    /// registry から外したセッションの監査＋closeを終了タスクとして登録し、
+    /// そのタスク群を返す。呼び出し側は削除と同じ await のない区間で呼び、
+    /// 全件登録してから待つこと（shutdown が取りこぼさないため）。
+    @discardableResult
+    private func registerClosingSessions(_ entries: [(id: String, session: BridgeSession, auditEvent: String?)]) -> [Task<Void, Never>] {
+        var tasks: [Task<Void, Never>] = []
+        for entry in entries {
+            let closingID = UUID()
+            let audit = self.audit
+            let session = entry.session
+            let sessionID = entry.id
+            let auditEvent = entry.auditEvent
+            let task = Task.detached { [weak self] in
+                if let auditEvent {
+                    await audit.log(event: auditEvent, fields: ["session": sessionID])
+                }
+                await session.close(sessionID: sessionID)
+                await self?.finishClosing(id: closingID)
+            }
+            closingTasks[closingID] = task
+            tasks.append(task)
+        }
+        return tasks
+    }
+
+    private func finishClosing(id: UUID) {
+        closingTasks.removeValue(forKey: id)
+    }
+
+    /// 登録済みの終了タスク群の完了を待つ。タスク同士は並列に進む。
+    private func awaitClosing(_ tasks: [Task<Void, Never>]) async {
+        for task in tasks {
+            await task.value
         }
     }
 
@@ -112,8 +180,13 @@ public actor BridgeRouter {
             }
             let response = await session.handle(request)
             if request.method == "DELETE", response.statusCode == 200 {
-                registry.remove(id: sessionID)
-                await session.close(sessionID: sessionID)
+                // 削除と終了タスク登録は await のない区間で行い、途中で
+                // shutdown が始まっても close の完了まで待たせる。
+                // shutdown の drain が先に取り除いていた場合はそちらが待つ。
+                if let entry = registry.remove(id: sessionID) {
+                    let tasks = registerClosingSessions([(id: entry.id, session: entry.session, auditEvent: nil)])
+                    await awaitClosing(tasks)
+                }
                 return response
             }
             return tracked(
@@ -197,8 +270,13 @@ public actor BridgeRouter {
             event: "session_started",
             fields: ["session": id, "activeSessions": String(registry.count)])
         if registry.isShuttingDown {
-            registry.remove(id: id)
-            await session.close(sessionID: id)
+            // 監査ログの await 中に shutdown が始まった場合。削除と
+            // 終了タスク登録は await のない区間で行う。drain が先に
+            // 取り除いていた場合は shutdown 側が close を待つ。
+            if let entry = registry.remove(id: id) {
+                let tasks = registerClosingSessions([(id: entry.id, session: entry.session, auditEvent: nil)])
+                await awaitClosing(tasks)
+            }
             return .error(statusCode: 503, .internalError("Bridge is shutting down"))
         }
         return tracked(response, sessionID: id, isNotificationStream: false)
@@ -247,26 +325,26 @@ public actor BridgeRouter {
     /// 次の initialize を受け付ける。処理中のリクエストがある間は
     /// その完了を待つが、通知待ちSSE接続は解放を妨げない。
     func dropDeadSessionsIfNeeded() async {
-        // 削除対象の確定と辞書からの削除は await のない区間で行い、
-        // actor再入で状態が変わる余地をなくす。
+        // 削除対象の確定・辞書からの削除・終了タスク登録は await のない
+        // 区間で行い、actor再入で状態が変わる余地をなくす。全件登録して
+        // から並列に完了を待つ。
         let closing = registry.extractDeadSessions(
             hasRunningToolCalls: { $0.hasRunningToolCalls },
             isUpstreamRunning: { $0.isUpstreamRunning })
-        for entry in closing {
-            await audit.log(event: "session_upstream_dead", fields: ["session": entry.id])
-            await entry.session.close(sessionID: entry.id)
-        }
+        let tasks = registerClosingSessions(
+            closing.map { (id: $0.id, session: $0.session, auditEvent: "session_upstream_dead") })
+        await awaitClosing(tasks)
     }
 
     func reapIdle() async {
         await dropDeadSessionsIfNeeded()
-        // 通知待ちSSE接続だけでは延命しない。判定と削除は await なしで行う。
+        // 通知待ちSSE接続だけでは延命しない。判定・削除・終了タスク登録は
+        // await なしで行い、全件登録してから並列に完了を待つ。
         let closing = registry.extractIdleSessions(
             now: now(), idleTimeout: .seconds(config.idleTimeoutSeconds),
             hasRunningToolCalls: { $0.hasRunningToolCalls })
-        for entry in closing {
-            await audit.log(event: "session_idle_timeout", fields: ["session": entry.id])
-            await entry.session.close(sessionID: entry.id)
-        }
+        let tasks = registerClosingSessions(
+            closing.map { (id: $0.id, session: $0.session, auditEvent: "session_idle_timeout") })
+        await awaitClosing(tasks)
     }
 }

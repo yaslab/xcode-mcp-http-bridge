@@ -10,7 +10,8 @@ public actor BridgeSession {
     private let toolFilter: ToolFilter
     private let audit: AuditLog
     private let synchronizer: ToolSynchronizer
-    private var closed = false
+    /// 終了処理のタスク。並行して close が呼ばれても同じ終了完了まで待つ。
+    private var closeTask: Task<Void, Never>?
 
     /// 実行中のツールがあるか。切断後も上流で動き続けるビルドを
     /// アイドル回収で殺さないため、ルーターが同期的に参照する。
@@ -137,9 +138,22 @@ public actor BridgeSession {
         return (name, id)
     }
 
+    /// セッションを閉じる。並行・複数回呼ばれても、最初の呼び出しの
+    /// 終了処理が完了するまで全員が待つ（途中で戻って上流プロセスが
+    /// 残ったまま shutdown が完了するのを防ぐ）。
     public func close(sessionID: String? = nil) async {
-        guard !closed else { return }
-        closed = true
+        if let closeTask {
+            await closeTask.value
+            return
+        }
+        // タスク登録までは await がないため、並行呼び出しが二重に
+        // 終了処理を始めることはない。
+        let task = Task { await self.performClose(sessionID: sessionID) }
+        closeTask = task
+        await task.value
+    }
+
+    private func performClose(sessionID: String?) async {
         // 同期の待機者を先に解放し、終了後に登録が書き換わらないようにする。
         await synchronizer.shutdown()
         await server.stop()
