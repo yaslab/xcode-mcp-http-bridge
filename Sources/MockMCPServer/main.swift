@@ -11,7 +11,9 @@ import MCP
 // - echo_path: 引数 path をそのままテキストと structuredContent で返す
 // - add_dynamic_tool: 新しいツールを登録し list_changed を発生させる
 
-let server = Server(name: "mock-mcp-server", version: "0.1.0")
+let server = Server(
+  name: "mock-mcp-server", version: "0.1.0",
+  instructions: "Mock instructions for bridge tests.")
 
 await server.addTool(
   Tool(
@@ -75,6 +77,41 @@ await server.addTool(
   // stderr の EOF をプロセス終了と誤認しないことのテスト用。
   close(STDERR_FILENO)
   return .text("stderr closed")
+}
+
+await server.addTool(
+  Tool(
+    name: "progress_tool",
+    description: "Reports progress then returns",
+    inputSchema: ["type": "object", "properties": [:]]
+  )
+) { _, context in
+  try await context.reportProgress(0.5, total: 1.0, message: "halfway /mock/path")
+  try await context.reportProgress(1.0, total: 1.0, message: "done")
+  return .text("progress done")
+}
+
+await server.addTool(
+  Tool(
+    name: "slow_tool",
+    description: "Sleeps for the given seconds",
+    inputSchema: [
+      "type": "object",
+      "properties": ["seconds": ["type": "number"]],
+    ]
+  )
+) { arguments, _ in
+  let seconds =
+    arguments["seconds"]?.doubleValue
+    ?? arguments["seconds"]?.intValue.map(Double.init) ?? 1
+  try await Task.sleep(for: .seconds(seconds))
+  return .text("slow done")
+}
+
+if ProcessInfo.processInfo.environment["MOCK_FAIL_LIST_TOOLS"] == "1" {
+  await server.setHandler(for: ListTools.self) { _, _ in
+    throw MCPError.internalError("list failed")
+  }
 }
 
 try await server.start(transport: StdioTransport())

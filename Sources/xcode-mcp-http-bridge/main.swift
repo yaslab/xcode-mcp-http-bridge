@@ -4,6 +4,7 @@ import Foundation
 import HTTPTypes
 import Hummingbird
 import MCP
+import ServiceLifecycle
 
 // xcode-mcp-http-bridge
 //
@@ -112,9 +113,12 @@ func runBridge(config: BridgeConfig) async throws {
     configuration: .init(address: .hostname(config.listenHost, port: config.port))
   )
   if !config.isLoopbackListenHost {
-    let warning =
+    var warning =
       "警告: listenHost \(config.listenHost) はループバック以外です。"
       + "認証はないため、LAN 内の他端末からも Xcode ツールを実行できます。"
+    if config.allowedTools == nil {
+      warning += " allowedTools が未指定のため全ツールが許可されています。"
+    }
     FileHandle.standardError.write(Data((warning + "\n").utf8))
     await audit.log(
       event: "non_loopback_listen_warning",
@@ -125,11 +129,48 @@ func runBridge(config: BridgeConfig) async throws {
     event: "bridge_started",
     fields: ["listenHost": config.listenHost, "port": String(config.port)]
   )
+  // GETの通知用SSEはセッションを閉じるまで終わらないため、runService の
+  // graceful shutdown だけでは互いに待ち合って終了しない。shutdown 開始時に
+  // セッションを閉じ、SSEを終わらせる。最大時間も付けて打ち切れるようにする。
+  let service = BridgeService(app: app, router: bridgeRouter)
+  var groupConfiguration = ServiceGroupConfiguration(
+    services: [service],
+    gracefulShutdownSignals: [.sigterm, .sigint],
+    logger: app.logger
+  )
+  groupConfiguration.maximumGracefulShutdownDuration = .seconds(15)
+  let group = ServiceGroup(configuration: groupConfiguration)
   do {
-    try await app.runService()
+    try await group.run()
   } catch {
     await bridgeRouter.shutdown()
     throw error
   }
   await bridgeRouter.shutdown()
+}
+
+/// graceful shutdown の開始時にセッションを閉じるためのラッパー。
+struct BridgeService<App: ApplicationProtocol>: Service {
+  let app: App
+  let router: BridgeRouter
+
+  func run() async throws {
+    // セッション終了（上流の後始末・監査ログ）まで待ってから戻る。
+    let shutdownTask = ShutdownTaskBox()
+    try await withGracefulShutdownHandler {
+      try await app.run()
+    } onGracefulShutdown: {
+      shutdownTask.set(Task { await router.shutdown() })
+    }
+    await shutdownTask.get()?.value
+  }
+}
+
+/// graceful shutdown で開始した後始末タスクの受け渡し。
+final class ShutdownTaskBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var task: Task<Void, Never>?
+
+  func set(_ task: Task<Void, Never>) { lock.withLock { self.task = task } }
+  func get() -> Task<Void, Never>? { lock.withLock { task } }
 }

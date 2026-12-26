@@ -15,6 +15,8 @@ import Subprocess
 /// stderrはstdoutパイプに混ぜず、読み捨てつつ監査ログへ流す（詰まると子が止まるため）。
 public final class UpstreamConnection: @unchecked Sendable {
   public let client: Client
+  /// 上流が initialize で返した instructions（下流へ中継する）。
+  public private(set) var instructions: String?
   private let runTask: Task<Void, Never>
   private let toUpstreamWrite: FileDescriptor
   private let fromUpstreamRead: FileDescriptor
@@ -120,7 +122,10 @@ public final class UpstreamConnection: @unchecked Sendable {
     do {
       // 上流が応答しないまま initialize が無期限に待つのを防ぐ。
       try await withThrowingTaskGroup(of: Void.self) { group in
-        group.addTask { _ = try await client.connect(transport: transport) }
+        group.addTask {
+          let info = try await client.connect(transport: transport)
+          connection.instructions = info.instructions
+        }
         group.addTask {
           try await Task.sleep(for: .seconds(60))
           throw UpstreamError.connectTimeout
@@ -137,9 +142,16 @@ public final class UpstreamConnection: @unchecked Sendable {
 
   private func startDrainingStderr(audit: AuditLog) {
     // FileHandle.bytes はLinuxに無いため readabilityHandler で読む。
-    // 行単位に区切って監査ログへ流し、パイプ詰まりで子を止めない。
+    // 行は AsyncStream に集め、1つのタスクで順序どおり監査ログへ流す
+    // （行ごとに Task を作ると順序が保証されない）。
     let handle = FileHandle(fileDescriptor: stderrRead.rawValue, closeOnDealloc: false)
     let buffer = StderrBuffer()
+    let (lines, continuation) = AsyncStream<String>.makeStream()
+    Task {
+      for await line in lines {
+        await audit.log(event: "upstream_stderr", fields: ["line": line])
+      }
+    }
     handle.readabilityHandler = { handle in
       let data = handle.availableData
       if data.isEmpty {
@@ -148,12 +160,13 @@ public final class UpstreamConnection: @unchecked Sendable {
         // 意味しない。生存判定は Subprocess.run の完了で行うため、
         // ここでは残りのバッファを流して読み取りを終えるだけにする。
         if let line = buffer.flush() {
-          Task { await audit.log(event: "upstream_stderr", fields: ["line": line]) }
+          continuation.yield(line)
         }
+        continuation.finish()
         return
       }
       for line in buffer.append(data) {
-        Task { await audit.log(event: "upstream_stderr", fields: ["line": line]) }
+        continuation.yield(line)
       }
     }
   }

@@ -13,8 +13,26 @@ public actor BridgeSession {
   private var registeredTools: [String: Tool] = [:]
   private var syncing = false
   private var syncPending = false
-  private var syncWaiters: [CheckedContinuation<Void, Never>] = []
+  private var syncWaiters: [CheckedContinuation<Void, any Error>] = []
   private var closed = false
+  /// 進捗通知の引き当て。上流用トークン → 下流の HandlerContext。
+  private var progressContexts: [ProgressToken: Server.HandlerContext] = [:]
+  /// 実行中ツール数。ルーターの回収判定を await なしで行うためロックで守る。
+  private let runningToolCounter = RunningToolCounter()
+  /// 監査ログ用のセッションID（initialize 後にルーターが設定する）。
+  private let sessionIDBox = SessionIDBox()
+  /// ツール完了時に lastUsed を更新するためのコールバック（ルーターが設定）。
+  private var onToolFinished: (@Sendable () async -> Void)?
+
+  /// 実行中のツールがあるか。切断後も上流で動き続けるビルドを
+  /// アイドル回収で殺さないため、ルーターが同期的に参照する。
+  public nonisolated var hasRunningToolCalls: Bool { runningToolCounter.count > 0 }
+
+  public nonisolated func setSessionID(_ id: String) { sessionIDBox.set(id) }
+
+  public func setOnToolFinished(_ callback: @escaping @Sendable () async -> Void) {
+    onToolFinished = callback
+  }
 
   /// 上流の生存状態。`upstream` は不変で内部はロックで守られるため、
   /// actorを経由せず同期的に読める（ルーターの削除判定をawaitなしで行うため）。
@@ -39,8 +57,15 @@ public actor BridgeSession {
   /// 上流へ接続し、ツール一覧を取得してHTTP側サーバーへ登録してから開始する。
   public static func start(config: BridgeConfig, audit: AuditLog) async throws -> BridgeSession {
     let upstream = try await UpstreamConnection.connect(config: config, audit: audit)
-    let mapper = PathMapper(mappings: config.pathMappings)
-    let server = Server(name: "xcode-mcp-http-bridge", version: "0.1.0")
+    let mapper = PathMapper(
+      mappings: config.pathMappings,
+      disableResultTextPathMappingTools: config.disableResultTextPathMappingTools)
+    // 上流の instructions を下流へ中継する。capabilities はツール0件でも
+    // tools を宣言できるよう明示する（後から list_changed で増えても使える）。
+    let server = Server(
+      name: "xcode-mcp-http-bridge", version: "0.1.0",
+      instructions: upstream.instructions,
+      capabilities: Server.Capabilities(tools: .init(listChanged: true)))
     let transport = StatefulHTTPServerTransport(
       validators: [
         BridgeOriginValidator(port: config.port, extraAllowedHosts: [config.listenHost]),
@@ -55,9 +80,18 @@ public actor BridgeSession {
       toolFilter: config.toolFilter, audit: audit
     )
     do {
-      // 変更通知を取りこぼさないよう、ハンドラー登録を初回同期より先に行う。
+      // ツール0件のまま開始しても tools/list が「メソッドなし」にならないよう、
+      // ダミーを登録して既定ハンドラーを入れさせ、すぐ外す。
+      let dummy = await server.addTool(
+        Tool(
+          name: "__bridge_placeholder__", description: "placeholder",
+          inputSchema: ["type": "object", "properties": [:]])
+      ) { _, _ in .text("") }
+      await dummy.remove()
+      // 変更通知・進捗通知を取りこぼさないよう、ハンドラー登録を初回同期より先に行う。
       // 通知側が先に同期を始めた場合、syncTools() はその完了まで待つ。
       await session.observeToolListChanges()
+      await session.observeProgress()
       try await session.syncTools()
       try await server.start(transport: transport)
     } catch {
@@ -72,23 +106,37 @@ public actor BridgeSession {
   func syncTools() async throws {
     // list_changed が連続しても同期を重ねない。実行中なら、完了後にもう一度
     // 回すよう予約し、その同期（再実行分を含む）の完了まで待つ。
-    // 初回同期が通知側の同期と競合しても、完了を待ってから進める。
+    // 失敗は待機者にも伝える（初回同期が失敗したのにツール空の
+    // セッションが始まるのを防ぐ）。
     if syncing {
       syncPending = true
-      await withCheckedContinuation { syncWaiters.append($0) }
+      try await withCheckedThrowingContinuation { syncWaiters.append($0) }
       return
     }
     syncing = true
-    defer {
-      syncing = false
-      let waiters = syncWaiters
-      syncWaiters = []
-      for waiter in waiters { waiter.resume() }
-    }
+    var failure: (any Error)?
     repeat {
       syncPending = false
-      try await syncToolsOnce()
+      do {
+        try await syncToolsOnce()
+        failure = nil
+      } catch {
+        failure = error
+        // 予約があれば、失敗後でも1回は再実行する。
+        if !syncPending { break }
+      }
     } while syncPending
+    syncing = false
+    let waiters = syncWaiters
+    syncWaiters = []
+    for waiter in waiters {
+      if let failure {
+        waiter.resume(throwing: failure)
+      } else {
+        waiter.resume()
+      }
+    }
+    if let failure { throw failure }
   }
 
   private func syncToolsOnce() async throws {
@@ -117,49 +165,69 @@ public actor BridgeSession {
       let audit = self.audit
       let toolName = tool.name
       registeredTools[toolName] = tool
-      registrations[toolName] = await server.addTool(tool) { arguments, _ in
+      let counter = runningToolCounter
+      let sessionIDBox = sessionIDBox
+      registrations[toolName] = await server.addTool(tool) { [weak self] arguments, context in
         let mappedArguments = arguments.mapValues { mapper.mapValueToHost($0) }
         let started = Date()
+        let callID = UUID().uuidString
+        var auditFields: [String: String] = [
+          "tool": toolName,
+          "call": callID,
+          "requestID": String(describing: context.requestID),
+        ]
+        if let sessionID = sessionIDBox.get() { auditFields["session"] = sessionID }
         await audit.log(
           event: "tool_call",
-          fields: [
-            "tool": toolName,
-            "arguments": Self.jsonString(mappedArguments),
-          ]
+          fields: auditFields.merging(["arguments": Self.jsonString(mappedArguments)]) { $1 }
         )
+        // 進捗通知の中継。下流のトークンをそのまま使わず、呼び出しごとに
+        // 上流用トークンを発行して引き当てる（衝突回避）。
+        var upstreamToken: ProgressToken?
+        if context.meta?.progressToken != nil {
+          let token = ProgressToken.string("bridge-\(callID)")
+          upstreamToken = token
+          await self?.registerProgressContext(token, context: context)
+        }
+        counter.increment()
         do {
           let result = try await upstream.client.callTool(
-            name: toolName, arguments: mappedArguments)
+            name: toolName, arguments: mappedArguments,
+            meta: upstreamToken.map { Metadata(progressToken: $0) })
+          counter.decrement()
+          if let upstreamToken { await self?.unregisterProgressContext(upstreamToken) }
+          await self?.toolFinished()
           await audit.log(
             event: "tool_result",
-            fields: [
-              "tool": toolName,
+            fields: auditFields.merging([
               "isError": String(result.isError),
               "durationMs": String(Int(Date().timeIntervalSince(started) * 1000)),
-            ]
+            ]) { $1 }
           )
-          return mapper.mapResultToContainer(result)
+          return mapper.mapResultToContainer(result, toolName: toolName)
         } catch is CancellationError {
-          // HTTP側のキャンセルはSDKクライアントが notifications/cancelled
-          // として上流へ伝える。ここでは記録だけしてそのまま投げる。
+          counter.decrement()
+          if let upstreamToken { await self?.unregisterProgressContext(upstreamToken) }
+          await self?.toolFinished()
           await audit.log(
             event: "tool_cancelled",
-            fields: [
-              "tool": toolName,
-              "durationMs": String(Int(Date().timeIntervalSince(started) * 1000)),
-            ]
+            fields: auditFields.merging([
+              "durationMs": String(Int(Date().timeIntervalSince(started) * 1000))
+            ]) { $1 }
           )
           throw CancellationError()
         } catch {
+          counter.decrement()
+          if let upstreamToken { await self?.unregisterProgressContext(upstreamToken) }
+          await self?.toolFinished()
           await audit.log(
             event: "tool_error",
-            fields: [
-              "tool": toolName,
+            fields: auditFields.merging([
               "error": String(describing: error),
               "durationMs": String(Int(Date().timeIntervalSince(started) * 1000)),
-            ]
+            ]) { $1 }
           )
-          throw error
+          throw mapper.mapErrorToContainer(error)
         }
       }
     }
@@ -170,6 +238,35 @@ public actor BridgeSession {
         "filteredOut": String(upstreamCount - tools.count),
       ]
     )
+  }
+
+  private func registerProgressContext(
+    _ token: ProgressToken, context: Server.HandlerContext
+  ) {
+    progressContexts[token] = context
+  }
+
+  private func unregisterProgressContext(_ token: ProgressToken) {
+    progressContexts.removeValue(forKey: token)
+  }
+
+  private func toolFinished() async {
+    await onToolFinished?()
+  }
+
+  /// 上流の進捗通知を、発行したトークンで引き当てて下流へ送る。
+  private func observeProgress() async {
+    await upstream.client.addNotificationHandler(for: ProgressNotification.self) {
+      [weak self] message in
+      guard let self else { return }
+      await self.forwardProgress(message.params)
+    }
+  }
+
+  private func forwardProgress(_ params: ProgressNotification.Parameters) async {
+    guard let context = progressContexts[params.progressToken] else { return }
+    let message = params.message.map { mapper.mapTextToContainer($0) }
+    try? await context.reportProgress(params.progress, total: params.total, message: message)
   }
 
   private func observeToolListChanges() async {
@@ -190,7 +287,10 @@ public actor BridgeSession {
     // エラーになるが、監査ログに残すためここで明示的に弾く。
     if request.method == "POST", let denied = Self.deniedToolCall(request.body, filter: toolFilter)
     {
-      await audit.log(event: "tool_denied", fields: ["tool": denied.name])
+      var fields = ["tool": denied.name, "call": UUID().uuidString]
+      if let sessionID = sessionIDBox.get() { fields["session"] = sessionID }
+      if let id = denied.id { fields["requestID"] = String(describing: id) }
+      await audit.log(event: "tool_denied", fields: fields)
       return .error(
         statusCode: 200,
         .invalidParams("Tool not allowed: \(denied.name)"),
@@ -239,4 +339,23 @@ public actor BridgeSession {
     else { return "{}" }
     return string
   }
+}
+
+/// 実行中ツール数のカウンタ。ルーターが同期的に読むためロックで守る。
+final class RunningToolCounter: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value = 0
+
+  var count: Int { lock.withLock { value } }
+  func increment() { lock.withLock { value += 1 } }
+  func decrement() { lock.withLock { value = max(0, value - 1) } }
+}
+
+/// セッションIDの受け渡し用ホルダ（監査ログ用）。
+final class SessionIDBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: String?
+
+  func set(_ id: String) { lock.withLock { value = id } }
+  func get() -> String? { lock.withLock { value } }
 }

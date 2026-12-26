@@ -26,11 +26,13 @@ final class BridgeIntegrationTests: XCTestCase {
 
   private func makeRouter(
     allowedTools: [String]? = nil, deniedTools: [String] = [], maxSessions: Int = 4,
-    idleTimeoutSeconds: Int = 600
+    idleTimeoutSeconds: Int = 600, upstreamEnvironment: [String: String] = [:],
+    upstreamCommand: [String]? = nil
   ) throws -> BridgeRouter {
     let config = BridgeConfig(
       port: 18765,
-      upstreamCommand: [try mockServerPath()],
+      upstreamCommand: try upstreamCommand ?? [mockServerPath()],
+      upstreamEnvironment: upstreamEnvironment,
       pathMappings: [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")],
       idleTimeoutSeconds: idleTimeoutSeconds,
       maxSessions: maxSessions,
@@ -126,6 +128,18 @@ final class BridgeIntegrationTests: XCTestCase {
     )
   }
 
+  /// 条件が満たされるまで待つ（固定sleepの置き換え）。
+  private func waitUntil(
+    timeoutSeconds: Double = 5, _ condition: () async -> Bool
+  ) async throws {
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while Date() < deadline {
+      if await condition() { return }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTFail("条件が満たされませんでした")
+  }
+
   func testInitializeListAndCall() async throws {
     let router = try makeRouter()
     await router.start()
@@ -218,7 +232,8 @@ final class BridgeIntegrationTests: XCTestCase {
       group.cancelAll()
       return first
     }
-    try await Task.sleep(for: .milliseconds(500))
+    await router.dropDeadSessionsIfNeeded()
+    try await waitUntil { await router.activeSessionCount == 0 }
 
     // 次の initialize が 503 にならず、新しいセッションを作れること。
     let secondInit = await post(router, body: initBody)
@@ -338,7 +353,8 @@ final class BridgeIntegrationTests: XCTestCase {
       group.cancelAll()
       return first
     }
-    try await Task.sleep(for: .milliseconds(500))
+    await router.dropDeadSessionsIfNeeded()
+    try await waitUntil { await router.activeSessionCount == 1 }
 
     // もう片方は通常どおり呼べる
     let body = try await callEcho(router, sessionID: survivor)
@@ -413,8 +429,10 @@ final class BridgeIntegrationTests: XCTestCase {
       group.cancelAll()
       return first
     }
-    try await Task.sleep(for: .milliseconds(500))
-    await router.dropDeadSessionsIfNeeded()
+    try await waitUntil {
+      await router.dropDeadSessionsIfNeeded()
+      return await router.activeSessionCount == 0
+    }
 
     // SSE接続が残っていても枠が解放され、新規 initialize できる。
     let reopened = try await openSession(router)
@@ -479,15 +497,188 @@ final class BridgeIntegrationTests: XCTestCase {
     )
     XCTAssertEqual(addResponse.statusCode, 200)
     _ = try await Self.collectMessages(addResponse)
-    // list_changed 通知による再同期を待つ。
-    try await Task.sleep(for: .milliseconds(500))
+    var listBody = ""
+    try await waitUntil {
+      let listResponse = await self.post(
+        router,
+        body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
+        sessionID: sessionID
+      )
+      listBody = (try? await Self.collectMessages(listResponse))?.joined(separator: "\n") ?? ""
+      return listBody.contains("dynamic_tool")
+    }
+    XCTAssertTrue(listBody.contains("dynamic_tool"), listBody)
+  }
 
+  func testProgressNotificationsRelayed() async throws {
+    let router = try makeRouter()
+    await router.start()
+    defer { Task { await router.shutdown() } }
+    let sessionID = try await openSession(router)
+    let response = await post(
+      router,
+      body:
+        #"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"progress_tool","arguments":{},"_meta":{"progressToken":"client-token"}}}"#,
+      sessionID: sessionID
+    )
+    XCTAssertEqual(response.statusCode, 200)
+    var messages: [String] = []
+    if case .stream(let events) = response.body {
+      var buffer = ""
+      for try await chunk in events {
+        buffer += String(decoding: chunk, as: UTF8.self)
+        for line in buffer.split(separator: "\n") where line.hasPrefix("data:") {
+          let message = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+          if !messages.contains(message) { messages.append(message) }
+        }
+        if messages.contains(where: { $0.contains("progress done") }) { break }
+      }
+    }
+    let joined = messages.joined(separator: "\n")
+    XCTAssertTrue(joined.contains("notifications/progress"), joined)
+    XCTAssertTrue(joined.contains("client-token"), joined)
+    XCTAssertFalse(joined.contains("bridge-"), joined)
+    XCTAssertTrue(joined.contains("halfway"), joined)
+  }
+
+  func testInstructionsRelayed() async throws {
+    let router = try makeRouter()
+    await router.start()
+    defer { Task { await router.shutdown() } }
+    let response = await post(router, body: Self.initializeBody)
+    let messages = try await Self.collectMessages(response).joined(separator: "\n")
+    XCTAssertTrue(messages.contains("Mock instructions"), messages)
+    XCTAssertTrue(messages.contains("\"tools\""), messages)
+  }
+
+  func testAllowedToolsEmptyReturnsEmptyList() async throws {
+    let router = try makeRouter(allowedTools: [])
+    await router.start()
+    defer { Task { await router.shutdown() } }
+    let sessionID = try await openSession(router)
     let listResponse = await post(
       router,
       body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
       sessionID: sessionID
     )
+    XCTAssertEqual(listResponse.statusCode, 200)
     let listBody = try await Self.collectMessages(listResponse).joined(separator: "\n")
-    XCTAssertTrue(listBody.contains("dynamic_tool"), listBody)
+    XCTAssertTrue(
+      listBody.contains("\"tools\":[]") || listBody.contains("\"tools\": []"), listBody)
+    XCTAssertFalse(listBody.contains("echo_path"), listBody)
+  }
+
+  func testInvalidInitializeDoesNotStartUpstream() async throws {
+    let router = try makeRouter(upstreamCommand: ["/nonexistent/mcpbridge"])
+    await router.start()
+    defer { Task { await router.shutdown() } }
+    let response = await router.handle(
+      MCP.HTTPRequest(
+        method: "POST",
+        headers: [
+          "Content-Type": "text/plain",
+          "Accept": "application/json, text/event-stream",
+          "Host": "127.0.0.1:18765",
+        ],
+        body: Data(Self.initializeBody.utf8), path: "/mcp"))
+    XCTAssertTrue((400..<500).contains(response.statusCode), "\(response.statusCode)")
+  }
+
+  func testListToolsFailureFailsInitialize() async throws {
+    let router = try makeRouter(upstreamEnvironment: ["MOCK_FAIL_LIST_TOOLS": "1"])
+    await router.start()
+    defer { Task { await router.shutdown() } }
+    let response = await post(router, body: Self.initializeBody)
+    XCTAssertEqual(response.statusCode, 502)
+  }
+
+  func testRunningToolSurvivesIdleReapAfterDisconnect() async throws {
+    let router = try makeRouter(maxSessions: 1, idleTimeoutSeconds: 1)
+    await router.start()
+    defer { Task { await router.shutdown() } }
+    let sessionID = try await openSession(router)
+    let response = await post(
+      router,
+      body:
+        #"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"slow_tool","arguments":{"seconds":3}}}"#,
+      sessionID: sessionID
+    )
+    XCTAssertEqual(response.statusCode, 200)
+    if case .stream(let events) = response.body {
+      let reading = Task {
+        for try await _ in events {}
+      }
+      try await Task.sleep(for: .milliseconds(300))
+      reading.cancel()
+    }
+    try await Task.sleep(for: .milliseconds(1200))
+    await router.reapIdle()
+    let countAfterReap = await router.activeSessionCount
+    XCTAssertEqual(countAfterReap, 1)
+    try await Task.sleep(for: .seconds(2))
+    await router.reapIdle()
+    let body = try await callEcho(router, sessionID: sessionID)
+    XCTAssertTrue(body.contains("/workspaces/foo/App.xcodeproj"), body)
+  }
+
+  func testLastEventIDReconnectExtendsSession() async throws {
+    let router = try makeRouter(maxSessions: 1, idleTimeoutSeconds: 1)
+    await router.start()
+    defer { Task { await router.shutdown() } }
+    let sessionID = try await openSession(router)
+    try await Task.sleep(for: .milliseconds(1200))
+    let stream = await router.handle(
+      MCP.HTTPRequest(
+        method: "GET",
+        headers: [
+          "Accept": "text/event-stream",
+          "Host": "127.0.0.1:18765",
+          "Mcp-Session-Id": sessionID,
+          "Last-Event-ID": "n1_1",
+        ],
+        path: "/mcp"))
+    XCTAssertEqual(stream.statusCode, 200)
+    await router.reapIdle()
+    let body = try await callEcho(router, sessionID: sessionID)
+    XCTAssertTrue(body.contains("/workspaces/foo/App.xcodeproj"), body)
+    _ = stream
+  }
+
+  func testShutdownRejectsNewInitialize() async throws {
+    let router = try makeRouter()
+    await router.start()
+    _ = try await openSession(router)
+    await router.shutdown()
+    let response = await post(router, body: Self.initializeBody)
+    XCTAssertEqual(response.statusCode, 503)
+  }
+
+  func testCancelledNotificationKeepsSessionUsable() async throws {
+    let router = try makeRouter()
+    await router.start()
+    defer { Task { await router.shutdown() } }
+    let sessionID = try await openSession(router)
+    let response = await post(
+      router,
+      body:
+        #"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"slow_tool","arguments":{"seconds":5}}}"#,
+      sessionID: sessionID
+    )
+    XCTAssertEqual(response.statusCode, 200)
+    let reading = Task {
+      if case .stream(let events) = response.body {
+        for try await _ in events {}
+      }
+    }
+    try await Task.sleep(for: .milliseconds(300))
+    _ = await post(
+      router,
+      body:
+        #"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":11,"reason":"test"}}"#,
+      sessionID: sessionID
+    )
+    let body = try await callEcho(router, sessionID: sessionID)
+    XCTAssertTrue(body.contains("/workspaces/foo/App.xcodeproj"), body)
+    reading.cancel()
   }
 }

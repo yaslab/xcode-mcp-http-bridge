@@ -84,7 +84,7 @@ initialize() {
       fi
       log "initialize returned 200 but no Mcp-Session-Id header"
     fi
-    approve_pending
+    approve_pending >&2
     sleep 5
   done
   return 1

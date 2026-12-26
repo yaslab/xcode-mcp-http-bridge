@@ -13,12 +13,12 @@ Linux上ではモック相手のテストまでしか確認できていないた
 ## 1. 前提確認
 
 ```sh
-sw_vers                                   # macOS 15以降（Xcode 27系は macOS 26.6以降の報告あり）
+sw_vers                                   # macOS 27
 xcodebuild -version                       # Xcode 27系であること
 xcode-select -p                           # /Applications/Xcode.app/Contents/Developer を指すこと
 xcrun --find mcpbridge                    # パスが表示されること
 xcrun mcp-server --help                   # ヘッドレス管理コマンドがあること
-swift --version                           # Swift 6.2.3以降
+swift --version                           # Swift 6.4以降
 ```
 
 - `xcode-select -p` が `/Library/Developer/CommandLineTools` の場合は

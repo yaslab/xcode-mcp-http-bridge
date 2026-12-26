@@ -30,6 +30,8 @@ public actor BridgeRouter {
   /// initialize 処理中（上流起動中）の数。上限判定に含める。
   private var starting = 0
   private var reaperTask: Task<Void, Never>?
+  /// shutdown 開始後は新規 initialize を受け付けない。
+  private var shuttingDown = false
 
   public init(config: BridgeConfig, audit: AuditLog) {
     self.config = config
@@ -37,6 +39,9 @@ public actor BridgeRouter {
     self.originValidator = BridgeOriginValidator(
       port: config.port, extraAllowedHosts: [config.listenHost])
   }
+
+  /// テスト用: 現在のセッション数。
+  var activeSessionCount: Int { sessions.count }
 
   public func start() {
     reaperTask = Task { [weak self] in
@@ -48,11 +53,15 @@ public actor BridgeRouter {
   }
 
   public func shutdown() async {
+    shuttingDown = true
     reaperTask?.cancel()
-    let closing = sessions
+    let closing = Array(sessions.values)
     sessions = [:]
-    for active in closing.values {
-      await active.session.close(sessionID: active.id)
+    // 上流が SIGTERM に応じないと1セッション約5秒かかるため並列に閉じる。
+    await withTaskGroup(of: Void.self) { group in
+      for active in closing {
+        group.addTask { await active.session.close(sessionID: active.id) }
+      }
     }
   }
 
@@ -75,6 +84,10 @@ public actor BridgeRouter {
       let isNotificationStream = request.method == "GET"
       if isNotificationStream {
         current.notificationStreams += 1
+        // Last-Event-ID 付き再接続は結果を受け取りに来ているので延命する。
+        if request.headers.keys.contains(where: { $0.lowercased() == "last-event-id" }) {
+          current.lastUsed = Date()
+        }
       } else {
         current.lastUsed = Date()
         current.activeRequests += 1
@@ -94,6 +107,20 @@ public actor BridgeRouter {
       return .error(
         statusCode: 400, .invalidRequest("Missing Mcp-Session-Id; send initialize first"))
     }
+    guard !shuttingDown else {
+      return .error(statusCode: 503, .internalError("Bridge is shutting down"))
+    }
+    // 不正な initialize で上流プロセスを起動しないよう、Accept / Content-Type は
+    // 起動前に検証する（セッション側トランスポートでも再検証される）。
+    let context = HTTPValidationContext(method: request.method)
+    if let rejection = AcceptHeaderValidator(mode: .requiresEventStream)
+      .validate(request, context: context)
+    {
+      return rejection
+    }
+    if let rejection = ContentTypeValidator().validate(request, context: context) {
+      return rejection
+    }
     guard sessions.count + starting < config.maxSessions else {
       return .error(
         statusCode: 503,
@@ -110,6 +137,10 @@ public actor BridgeRouter {
       return .error(statusCode: 502, .internalError("Upstream connection failed: \(error)"))
     }
 
+    if shuttingDown {
+      await session.close()
+      return .error(statusCode: 503, .internalError("Bridge is shutting down"))
+    }
     let response = await session.handle(request)
     guard let id = response.headers[HTTPHeaderName.sessionID], case .stream = response.body else {
       await session.close()
@@ -118,6 +149,10 @@ public actor BridgeRouter {
     sessions[id] = ActiveSession(
       id: id, session: session, lastUsed: Date(), activeRequests: 1,
       notificationStreams: 0)
+    session.setSessionID(id)
+    await session.setOnToolFinished { [weak self] in
+      await self?.touch(sessionID: id)
+    }
     await audit.log(
       event: "session_started",
       fields: ["session": id, "activeSessions": String(sessions.count)])
@@ -180,6 +215,13 @@ public actor BridgeRouter {
     return forwarded
   }
 
+  /// ツール完了時に lastUsed を更新する。
+  private func touch(sessionID: String) {
+    guard var current = sessions[sessionID] else { return }
+    current.lastUsed = Date()
+    sessions[sessionID] = current
+  }
+
   private func finished(sessionID: String, isNotificationStream: Bool) {
     guard var current = sessions[sessionID] else { return }
     if isNotificationStream {
@@ -199,7 +241,9 @@ public actor BridgeRouter {
     // actor再入で状態が変わる余地をなくす。
     var closing: [ActiveSession] = []
     for (id, current) in sessions
-    where current.activeRequests == 0 && !current.session.isUpstreamRunning {
+    where current.activeRequests == 0 && !current.session.hasRunningToolCalls
+      && !current.session.isUpstreamRunning
+    {
       closing.append(current)
       sessions.removeValue(forKey: id)
     }
@@ -216,6 +260,7 @@ public actor BridgeRouter {
     var closing: [ActiveSession] = []
     for (id, current) in sessions
     where current.activeRequests == 0
+      && !current.session.hasRunningToolCalls
       && now.timeIntervalSince(current.lastUsed) > TimeInterval(config.idleTimeoutSeconds)
     {
       closing.append(current)
