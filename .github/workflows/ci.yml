@@ -35,9 +35,8 @@ jobs:
         run: swift format lint --strict --recursive Package.swift Sources Tests
 
       # 統合テストが MockMCPServer バイナリを必要とするため先にビルドする。
-      # 本体は swift test がビルドするため、ここでは MockMCPServer だけ。
-      - name: Build MockMCPServer
-        run: swift build --product MockMCPServer
+      - name: Build
+        run: swift build
 
       - name: Test
         run: swift test
