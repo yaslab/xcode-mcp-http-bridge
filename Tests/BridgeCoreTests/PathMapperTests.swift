@@ -211,6 +211,26 @@ struct PathMapperReviewTests {
         #expect(result.structuredContent == .object(["error": .string("error at /workspaces/app/foo/bar:10")]))
     }
 
+    @Test func rootFromMappingTextAndStructuredAgree() {
+        let mapper = PathMapper(mappings: [PathMapping(from: "/", to: "/Users/me/project")])
+        let input = "/Users/me/project/Sources/App.swift"
+        #expect(mapper.mapToContainer(input) == "/Sources/App.swift")
+        #expect(mapper.mapTextToContainer(input) == "/Sources/App.swift")
+        #expect(mapper.mapTextToContainer("built \(input) ok") == "built /Sources/App.swift ok")
+        // file URI でも余分なスラッシュが付かない。
+        #expect(mapper.mapToContainer("file:///Users/me/project/Sources/App.swift") == "file:///Sources/App.swift")
+        #expect(mapper.mapTextToContainer("file:///Users/me/project/Sources/App.swift") == "file:///Sources/App.swift")
+        // ルート自体は "/" のまま。
+        #expect(mapper.mapToContainer("/Users/me/project") == "/")
+        #expect(mapper.mapTextToContainer("/Users/me/project") == "/")
+        let result = mapper.mapResultToContainer(
+            CallTool.Result(
+                content: [.text(input)],
+                structuredContent: .object(["path": .string(input)])))
+        #expect(result.content.first?.textValue == "/Sources/App.swift")
+        #expect(result.structuredContent == .object(["path": .string("/Sources/App.swift")]))
+    }
+
     @Test func structuredEmbeddedPath() {
         let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")])
         let result = mapper.mapResultToContainer(

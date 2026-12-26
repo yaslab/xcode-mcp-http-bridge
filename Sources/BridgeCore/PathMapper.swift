@@ -221,7 +221,12 @@ public struct PathMapper: Sendable {
                     break
                 }
                 guard Self.isRightBoundary(after) else { continue }
-                result += to
+                // 置換先がルート "/" で残りも "/" から始まる場合は、
+                // 残りのスラッシュを利用して二重スラッシュにしない
+                // （mapToContainer の結果と一致させる）。
+                if !(to == "/" && after.first == "/") {
+                    result += to
+                }
                 index = text.index(index, offsetBy: from.count)
                 previous = from.last
                 matched = true
