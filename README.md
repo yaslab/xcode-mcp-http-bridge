@@ -34,7 +34,7 @@ swift build -c release
 ```
 
 設定ファイルなしでも既定値（`127.0.0.1:8765`、上流は `/usr/bin/xcrun mcpbridge`）で起動する。
-`--port <port>` でポートだけ上書きできる。
+`--port <port>` でポートだけ上書きできる。引数パースは swift-argument-parser で、`--help` で使い方を表示する。
 
 エンドポイントは `http://127.0.0.1:8765/mcp`。MCPクライアントには Streamable HTTP のURLとして登録する。
 
