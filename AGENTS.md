@@ -1,5 +1,9 @@
 # AGENTS.md
 
+## コード
+
+- `try?` でエラーを握りつぶすのは禁止。エラーは処理するか、記録するか、呼び出し元へ伝えること。
+
 ## テスト
 
 - テストは XCTest ではなく Swift Testing（`import Testing`、`@Test` / `#expect` / `#require`）で実装すること。
