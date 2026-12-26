@@ -48,7 +48,7 @@ public final class UpstreamConnection: Sendable {
     /// 環境変数で素通しするキー（対象Xcodeの指定・安定セッションID）。
     static let passthroughEnvironmentKeys = ["MCP_XCODE_PID", "MCP_XCODE_SESSION_ID"]
 
-    public static func connect(config: BridgeConfig, audit: AuditLog) async throws
+    public static func connect(config: BridgeConfig, audit: AuditLog, timeout: Duration = .seconds(60)) async throws
         -> UpstreamConnection
     {
         let command = config.upstreamCommand
@@ -111,19 +111,16 @@ public final class UpstreamConnection: Sendable {
 
         do {
             // 上流が応答しないまま initialize が無期限に待つのを防ぐ。
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    let info = try await client.connect(transport: transport)
-                    connection.setInstructions(info.instructions)
-                }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(60))
-                    throw UpstreamError.connectTimeout
-                }
-                try await group.next()
-                group.cancelAll()
+            // 構造化並行性だとキャンセルに応じない処理の完了まで待ってしまうため、
+            // タイムアウト側が先に返るレースにする（後始末は close() が行う）。
+            let instructions = try await withTimeout(timeout, error: UpstreamError.connectTimeout(timeout)) {
+                try await client.connect(transport: transport).instructions
             }
+            connection.setInstructions(instructions)
         } catch {
+            if case UpstreamError.connectTimeout = error {
+                await audit.log(event: "upstream_connect_timeout", fields: ["timeoutSeconds": String(timeout.components.seconds)])
+            }
             await connection.close()
             throw error
         }
@@ -220,13 +217,89 @@ private final class RunState: Sendable {
 }
 
 public enum UpstreamError: Error, CustomStringConvertible {
-    case connectTimeout
+    case connectTimeout(Duration)
 
     public var description: String {
         switch self {
-        case .connectTimeout:
-            return "上流への接続がタイムアウトしました（60秒）"
+        case .connectTimeout(let timeout):
+            return "上流への接続がタイムアウトしました（\(timeout.components.seconds)秒）"
         }
+    }
+}
+
+/// 処理とタイムアウトを競わせ、先に決着した方を返す。
+///
+/// タイムアウト時は処理側タスクをキャンセルするが、その完了は待たない
+/// （キャンセルに応じない処理があっても呼び出し側は解放される）。
+/// 呼び出し側タスクのキャンセルも両方へ伝える。
+private final class TimeoutRace<T: Sendable>: Sendable {
+    private struct State {
+        var continuation: CheckedContinuation<T, any Error>?
+        var operationTask: Task<Void, Never>?
+        var timeoutTask: Task<Void, Never>?
+        var finished = false
+    }
+
+    private let state = Mutex(State())
+
+    func setContinuation(_ continuation: CheckedContinuation<T, any Error>) {
+        state.withLock { $0.continuation = continuation }
+    }
+
+    func setTasks(operation: Task<Void, Never>, timeout: Task<Void, Never>) {
+        let finished = state.withLock {
+            $0.operationTask = operation
+            $0.timeoutTask = timeout
+            return $0.finished
+        }
+        if finished {
+            operation.cancel()
+            timeout.cancel()
+        }
+    }
+
+    func finish(_ result: Result<T, any Error>) {
+        let (continuation, operation, timeout) = state.withLock { state -> (CheckedContinuation<T, any Error>?, Task<Void, Never>?, Task<Void, Never>?) in
+            guard !state.finished else { return (nil, nil, nil) }
+            state.finished = true
+            defer {
+                state.continuation = nil
+                state.operationTask = nil
+                state.timeoutTask = nil
+            }
+            return (state.continuation, state.operationTask, state.timeoutTask)
+        }
+        guard let continuation else { return }
+        operation?.cancel()
+        timeout?.cancel()
+        continuation.resume(with: result)
+    }
+}
+
+func withTimeout<T: Sendable>(_ timeout: Duration, error: any Error, operation: @escaping @Sendable () async throws -> T) async throws -> T {
+    let race = TimeoutRace<T>()
+    return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+            race.setContinuation(continuation)
+            let operationTask = Task {
+                do {
+                    race.finish(.success(try await operation()))
+                } catch {
+                    race.finish(.failure(error))
+                }
+            }
+            let timeoutTask = Task {
+                do {
+                    try await Task.sleep(for: timeout)
+                    race.finish(.failure(error))
+                } catch {
+                    // キャンセルされた場合は何もしない（決着済み）。
+                }
+            }
+            race.setTasks(operation: operationTask, timeout: timeoutTask)
+        }
+    } onCancel: {
+        race.finish(.failure(CancellationError()))
     }
 }
 

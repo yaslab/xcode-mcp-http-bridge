@@ -25,6 +25,8 @@ public actor BridgeRouter {
 
     private let config: BridgeConfig
     private let audit: AuditLog
+    /// セッション初期化（上流接続＋初回ツール同期）全体の上限時間。
+    private let initializationTimeout: Duration
     private let originValidator: BridgeOriginValidator
     private var sessions: [String: ActiveSession] = [:]
     /// initialize 処理中（上流起動中）の数。上限判定に含める。
@@ -33,9 +35,10 @@ public actor BridgeRouter {
     /// shutdown 開始後は新規 initialize を受け付けない。
     private var shuttingDown = false
 
-    public init(config: BridgeConfig, audit: AuditLog) {
+    public init(config: BridgeConfig, audit: AuditLog, initializationTimeout: Duration = .seconds(60)) {
         self.config = config
         self.audit = audit
+        self.initializationTimeout = initializationTimeout
         self.originValidator = BridgeOriginValidator(
             port: config.port, extraAllowedHosts: [config.listenHost])
     }
@@ -127,7 +130,7 @@ public actor BridgeRouter {
         defer { starting -= 1 }
         let session: BridgeSession
         do {
-            session = try await BridgeSession.start(config: config, audit: audit)
+            session = try await BridgeSession.start(config: config, audit: audit, initializationTimeout: initializationTimeout)
         } catch {
             await audit.log(event: "session_start_failed", fields: ["error": String(describing: error)])
             return .error(statusCode: 502, .internalError("Upstream connection failed: \(error)"))

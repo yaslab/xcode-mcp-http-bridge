@@ -61,9 +61,38 @@ await server.addTool(
     return .text("slow done")
 }
 
-if ProcessInfo.processInfo.environment["MOCK_FAIL_LIST_TOOLS"] == "1" {
+let environment = ProcessInfo.processInfo.environment
+if let pidFile = environment["MOCK_PID_FILE"] {
+    try? String(ProcessInfo.processInfo.processIdentifier).write(toFile: pidFile, atomically: true, encoding: .utf8)
+}
+
+if environment["MOCK_FAIL_LIST_TOOLS"] == "1"
+    || environment["MOCK_REPEAT_CURSOR"] == "1"
+    || environment["MOCK_HANG_LIST_TOOLS_ONCE_FILE"] != nil
+    || environment["MOCK_DELAY_LIST_TOOLS_SECONDS"] != nil
+{
     await server.setHandler(for: ListTools.self) { _, _ in
-        throw MCPError.internalError("list failed")
+        if environment["MOCK_FAIL_LIST_TOOLS"] == "1" {
+            throw MCPError.internalError("list failed")
+        }
+        if environment["MOCK_REPEAT_CURSOR"] == "1" {
+            return ListTools.Result(tools: [], nextCursor: "same-cursor")
+        }
+        if let delay = environment["MOCK_DELAY_LIST_TOOLS_SECONDS"].flatMap(Double.init) {
+            try await Task.sleep(for: .seconds(delay))
+        }
+        if let marker = environment["MOCK_HANG_LIST_TOOLS_ONCE_FILE"],
+            !FileManager.default.fileExists(atPath: marker)
+        {
+            _ = FileManager.default.createFile(atPath: marker, contents: nil)
+            // 初回だけ応答しない。ブリッジ側のタイムアウトで打ち切られる想定。
+            try await Task.sleep(for: .seconds(3600))
+        }
+        return ListTools.Result(tools: [
+            Tool(
+                name: "echo_path", description: "Returns the given path",
+                inputSchema: ["type": "object", "properties": ["path": ["type": "string"]], "required": ["path"]])
+        ])
     }
 }
 

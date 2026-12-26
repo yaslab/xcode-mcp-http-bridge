@@ -10,6 +10,8 @@ public actor BridgeSession {
     private let mapper: PathMapper
     private let toolFilter: ToolFilter
     private let audit: AuditLog
+    /// tools/list 同期全体の上限時間。初回は初期化全体の残り時間で短縮される。
+    private let toolSyncTimeout: Duration
     private var registrations: [String: Server.ToolRegistration] = [:]
     private var registeredTools: [String: Tool] = [:]
     private var syncing = false
@@ -39,18 +41,27 @@ public actor BridgeSession {
     /// actorを経由せず同期的に読める（ルーターの削除判定をawaitなしで行うため）。
     public nonisolated var isUpstreamRunning: Bool { upstream.isRunning }
 
-    private init(server: Server, transport: StatefulHTTPServerTransport, upstream: UpstreamConnection, mapper: PathMapper, toolFilter: ToolFilter, audit: AuditLog) {
+    private init(server: Server, transport: StatefulHTTPServerTransport, upstream: UpstreamConnection, mapper: PathMapper, toolFilter: ToolFilter, audit: AuditLog, toolSyncTimeout: Duration) {
         self.server = server
         self.transport = transport
         self.upstream = upstream
         self.mapper = mapper
         self.toolFilter = toolFilter
         self.audit = audit
+        self.toolSyncTimeout = toolSyncTimeout
     }
 
     /// 上流へ接続し、ツール一覧を取得してHTTP側サーバーへ登録してから開始する。
-    public static func start(config: BridgeConfig, audit: AuditLog) async throws -> BridgeSession {
-        let upstream = try await UpstreamConnection.connect(config: config, audit: audit)
+    ///
+    /// 接続から初回ツール同期までを `initializationTimeout` 以内に収める。
+    /// tools/list が応答しない上流でセッション枠（starting）が
+    /// 解放されないままになるのを防ぐ。tools/call には適用しない
+    /// （ビルド等が長時間かかるため）。
+    public static func start(config: BridgeConfig, audit: AuditLog, initializationTimeout: Duration = .seconds(60)) async throws -> BridgeSession {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: initializationTimeout)
+        func remaining() -> Duration { clock.now.duration(to: deadline) }
+        let upstream = try await UpstreamConnection.connect(config: config, audit: audit, timeout: max(remaining(), .zero))
         let mapper = PathMapper(
             mappings: config.pathMappings,
             disableResultTextPathMappingTools: config.disableResultTextPathMappingTools)
@@ -69,7 +80,7 @@ public actor BridgeSession {
                 SessionValidator(),
             ]
         )
-        let session = BridgeSession(server: server, transport: transport, upstream: upstream, mapper: mapper, toolFilter: config.toolFilter, audit: audit)
+        let session = BridgeSession(server: server, transport: transport, upstream: upstream, mapper: mapper, toolFilter: config.toolFilter, audit: audit, toolSyncTimeout: initializationTimeout)
         do {
             // ツール0件のまま開始しても tools/list が「メソッドなし」にならないよう、
             // ダミーを登録して既定ハンドラーを入れさせ、すぐ外す。
@@ -83,9 +94,13 @@ public actor BridgeSession {
             // 通知側が先に同期を始めた場合、syncTools() はその完了まで待つ。
             await session.observeToolListChanges()
             await session.observeProgress()
-            try await session.syncTools()
+            try await session.syncTools(timeout: max(remaining(), .zero))
+            guard remaining() > .zero else { throw ToolSyncError.timeout }
             try await server.start(transport: transport)
         } catch {
+            if case ToolSyncError.timeout = error {
+                await audit.log(event: "session_initialization_timeout", fields: ["timeoutSeconds": String(initializationTimeout.components.seconds)])
+            }
             await upstream.close()
             throw error
         }
@@ -94,7 +109,8 @@ public actor BridgeSession {
 
     /// 上流の tools/list を全ページ取得し、HTTP側の登録を同期する。
     /// 追加・置換はSDKが list_changed 通知を送る。消えたツールは登録解除する。
-    func syncTools() async throws {
+    func syncTools(timeout: Duration? = nil) async throws {
+        let timeout = timeout ?? toolSyncTimeout
         // list_changed が連続しても同期を重ねない。実行中なら、完了後にもう一度
         // 回すよう予約し、その同期（再実行分を含む）の完了まで待つ。
         // 失敗は待機者にも伝える（初回同期が失敗したのにツール空の
@@ -109,7 +125,7 @@ public actor BridgeSession {
         repeat {
             syncPending = false
             do {
-                try await syncToolsOnce()
+                try await syncToolsOnce(timeout: timeout)
                 failure = nil
             } catch {
                 failure = error
@@ -130,14 +146,39 @@ public actor BridgeSession {
         if let failure { throw failure }
     }
 
-    private func syncToolsOnce() async throws {
+    /// tools/list の最大ページ数。cursor が進まない上流で無限に回るのを防ぐ。
+    static let maxToolListPages = 100
+
+    private func syncToolsOnce(timeout: Duration) async throws {
         var tools: [Tool] = []
         var cursor: String? = nil
-        repeat {
-            let page = try await upstream.client.listTools(cursor: cursor)
+        var seenCursors: Set<String> = []
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        for _ in 0..<Self.maxToolListPages {
+            let remaining = clock.now.duration(to: deadline)
+            guard remaining > .zero else { throw ToolSyncError.timeout }
+            // ページごとに残り時間を上限として渡す。SDKがタイムアウト時に
+            // 待機中リクエストをキャンセルする（tools/call には付けない）。
+            let page: ListTools.Result
+            do {
+                page = try await upstream.client.send(ListTools.request(.init(cursor: cursor))).value(timeout: remaining)
+            } catch is RequestTimeoutError {
+                throw ToolSyncError.timeout
+            }
             tools.append(contentsOf: page.tools)
-            cursor = page.nextCursor
-        } while cursor != nil
+            guard let nextCursor = page.nextCursor else {
+                cursor = nil
+                break
+            }
+            guard seenCursors.insert(nextCursor).inserted else {
+                throw ToolSyncError.repeatedCursor(nextCursor)
+            }
+            cursor = nextCursor
+        }
+        if cursor != nil {
+            throw ToolSyncError.tooManyPages(limit: Self.maxToolListPages)
+        }
 
         // 許可されていないツールは登録しない（tools/list に出さない）。
         // list_changed での再同期でも同じ判定を適用する。
@@ -306,6 +347,24 @@ final class RunningToolCounter: Sendable {
     var count: Int { value.withLock { $0 } }
     func increment() { value.withLock { $0 += 1 } }
     func decrement() { value.withLock { $0 = max(0, $0 - 1) } }
+}
+
+/// ツール同期の失敗。初期化時はセッション開始失敗として扱う。
+enum ToolSyncError: Error, CustomStringConvertible {
+    case timeout
+    case repeatedCursor(String)
+    case tooManyPages(limit: Int)
+
+    var description: String {
+        switch self {
+        case .timeout:
+            return "tools/list がタイムアウトしました"
+        case .repeatedCursor(let cursor):
+            return "tools/list の cursor が繰り返されました: \(cursor)"
+        case .tooManyPages(let limit):
+            return "tools/list のページ数が上限（\(limit)）を超えました"
+        }
+    }
 }
 
 /// セッションIDの受け渡し用ホルダ（監査ログ用）。

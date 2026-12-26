@@ -4,6 +4,12 @@ import Testing
 
 @testable import BridgeCore
 
+#if canImport(Glibc)
+    import Glibc
+#elseif canImport(Darwin)
+    import Darwin
+#endif
+
 /// モックstdioサーバーを上流にして、HTTP側の initialize → tools/list → tools/call を確認する。
 @Suite(.serialized)
 struct BridgeIntegrationTests {
@@ -28,7 +34,7 @@ struct BridgeIntegrationTests {
     private func makeRouter(
         allowedTools: [String]? = nil, deniedTools: [String] = [], maxSessions: Int = 4,
         idleTimeoutSeconds: Int = 600, upstreamEnvironment: [String: String] = [:],
-        upstreamCommand: [String]? = nil
+        upstreamCommand: [String]? = nil, initializationTimeout: Duration = .seconds(60)
     ) throws -> BridgeRouter {
         let config = BridgeConfig(
             port: 18765,
@@ -40,7 +46,7 @@ struct BridgeIntegrationTests {
             allowedTools: allowedTools,
             deniedTools: deniedTools
         )
-        return BridgeRouter(config: config, audit: AuditLog(path: nil))
+        return BridgeRouter(config: config, audit: AuditLog(path: nil), initializationTimeout: initializationTimeout)
     }
 
     private func post(_ router: BridgeRouter, body: String, sessionID: String? = nil, origin: String? = nil) async -> MCP.HTTPResponse {
@@ -486,6 +492,55 @@ struct BridgeIntegrationTests {
         defer { Task { await router.shutdown() } }
         let response = await post(router, body: Self.initializeBody)
         #expect(response.statusCode == 502)
+    }
+
+    @Test func hangingListToolsTimesOutAndFreesSlot() async throws {
+        let marker = NSTemporaryDirectory() + "bridge-hang-\(UUID().uuidString)"
+        let pidFile = NSTemporaryDirectory() + "bridge-pid-\(UUID().uuidString)"
+        defer {
+            try? FileManager.default.removeItem(atPath: marker)
+            try? FileManager.default.removeItem(atPath: pidFile)
+        }
+        let router = try makeRouter(
+            maxSessions: 1,
+            upstreamEnvironment: ["MOCK_HANG_LIST_TOOLS_ONCE_FILE": marker, "MOCK_PID_FILE": pidFile],
+            initializationTimeout: .seconds(2))
+        await router.start()
+        defer { Task { await router.shutdown() } }
+
+        // initialize は成功するが tools/list が応答しない上流。
+        // 初期化全体のタイムアウトで 502 になり、枠が解放される。
+        let started = Date()
+        let response = await post(router, body: Self.initializeBody)
+        #expect(response.statusCode == 502)
+        #expect(Date().timeIntervalSince(started) < 10)
+        let count = await router.activeSessionCount
+        #expect(count == 0)
+
+        // タイムアウトした上流プロセスが残っていない。
+        let pidText = try String(contentsOfFile: pidFile, encoding: .utf8)
+        let pid = try #require(Int32(pidText.trimmingCharacters(in: .whitespaces)))
+        try await waitUntil { kill(pid, 0) != 0 }
+
+        // 枠が解放されているので、新しいセッションを作成できる
+        // （モックは2回目以降通常応答する）。
+        let sessionID = try await openSession(router)
+        let body = try await callEcho(router, sessionID: sessionID)
+        #expect(body.contains("/workspaces/foo/App.xcodeproj"), "\(body)")
+    }
+
+    @Test func repeatedCursorFailsInitialize() async throws {
+        let router = try makeRouter(
+            upstreamEnvironment: ["MOCK_REPEAT_CURSOR": "1"],
+            initializationTimeout: .seconds(10))
+        await router.start()
+        defer { Task { await router.shutdown() } }
+        let started = Date()
+        let response = await post(router, body: Self.initializeBody)
+        #expect(response.statusCode == 502)
+        #expect(Date().timeIntervalSince(started) < 10)
+        let count = await router.activeSessionCount
+        #expect(count == 0)
     }
 
     @Test func runningToolSurvivesIdleReapAfterDisconnect() async throws {
