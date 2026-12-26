@@ -10,6 +10,9 @@ import Testing
 ///
 /// 登録先は SDK の Server の代わりにフェイクを使い、登録・解除の発行を
 /// ゲートで止めて「発行中」に次世代や shutdown を割り込ませる。
+/// タイミング依存のテストが多いため直列実行し、並行負荷で
+/// 他のタイミング系テストを不安定にしない。
+@Suite(.serialized)
 struct ToolSynchronizerTests {
     /// キャンセルに応じない待機ゲート。解放後は素通りする。
     private final class Gate: Sendable {
@@ -190,7 +193,8 @@ struct ToolSynchronizerTests {
     }
 
     private func waitUntil(_ description: String, _ condition: () async -> Bool) async throws {
-        for _ in 0..<1000 {
+        // 全体実行時は並行負荷で進みが遅れるため、待機上限は長めに取る。
+        for _ in 0..<5000 {
             if await condition() { return }
             try await Task.sleep(for: .milliseconds(2))
         }
