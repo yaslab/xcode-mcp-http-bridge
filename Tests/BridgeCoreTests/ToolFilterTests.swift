@@ -1,70 +1,70 @@
 import Foundation
-import XCTest
+import Testing
 
 @testable import BridgeCore
 
-final class ToolFilterTests: XCTestCase {
-    func testOmittedAllowsAll() {
+struct ToolFilterTests {
+    @Test func omittedAllowsAll() {
         let filter = ToolFilter()
-        XCTAssertTrue(filter.isAllowed("BuildProject"))
-        XCTAssertTrue(filter.isAllowed("anything"))
+        #expect(filter.isAllowed("BuildProject"))
+        #expect(filter.isAllowed("anything"))
     }
 
-    func testExactMatch() {
+    @Test func exactMatch() {
         let filter = ToolFilter(allowedTools: ["BuildProject", "XcodeListWindows"])
-        XCTAssertTrue(filter.isAllowed("BuildProject"))
-        XCTAssertTrue(filter.isAllowed("XcodeListWindows"))
-        XCTAssertFalse(filter.isAllowed("BuildProjectExtra"))
-        XCTAssertFalse(filter.isAllowed("RunAllTests"))
+        #expect(filter.isAllowed("BuildProject"))
+        #expect(filter.isAllowed("XcodeListWindows"))
+        #expect(!filter.isAllowed("BuildProjectExtra"))
+        #expect(!filter.isAllowed("RunAllTests"))
     }
 
-    func testPrefixMatch() {
+    @Test func prefixMatch() {
         let filter = ToolFilter(allowedTools: ["Xcode*"])
-        XCTAssertTrue(filter.isAllowed("XcodeListWindows"))
-        XCTAssertTrue(filter.isAllowed("Xcode"))
-        XCTAssertFalse(filter.isAllowed("BuildProject"))
+        #expect(filter.isAllowed("XcodeListWindows"))
+        #expect(filter.isAllowed("Xcode"))
+        #expect(!filter.isAllowed("BuildProject"))
     }
 
-    func testStarMatchesAll() {
+    @Test func starMatchesAll() {
         let filter = ToolFilter(allowedTools: ["*"])
-        XCTAssertTrue(filter.isAllowed("BuildProject"))
+        #expect(filter.isAllowed("BuildProject"))
     }
 
-    func testEmptyAllowedDeniesAll() {
+    @Test func emptyAllowedDeniesAll() {
         let filter = ToolFilter(allowedTools: [])
-        XCTAssertFalse(filter.isAllowed("BuildProject"))
+        #expect(!filter.isAllowed("BuildProject"))
     }
 
-    func testDeniedTakesPrecedence() {
+    @Test func deniedTakesPrecedence() {
         let filter = ToolFilter(allowedTools: ["Xcode*", "BuildProject"], deniedTools: ["XcodeListWindows", "Build*"])
-        XCTAssertTrue(filter.isAllowed("XcodeOpenWorkspace"))
-        XCTAssertFalse(filter.isAllowed("XcodeListWindows"))
-        XCTAssertFalse(filter.isAllowed("BuildProject"))
+        #expect(filter.isAllowed("XcodeOpenWorkspace"))
+        #expect(!filter.isAllowed("XcodeListWindows"))
+        #expect(!filter.isAllowed("BuildProject"))
     }
 
-    func testDeniedOnly() {
+    @Test func deniedOnly() {
         let filter = ToolFilter(deniedTools: ["die"])
-        XCTAssertTrue(filter.isAllowed("echo_path"))
-        XCTAssertFalse(filter.isAllowed("die"))
+        #expect(filter.isAllowed("echo_path"))
+        #expect(!filter.isAllowed("die"))
     }
 
-    func testConfigDecodingAndValidation() throws {
+    @Test func configDecodingAndValidation() throws {
         let json = #"{"allowedTools":["Xcode*"],"deniedTools":["XcodeListWindows"]}"#
         let config = try JSONDecoder().decode(BridgeConfig.self, from: Data(json.utf8))
-        XCTAssertEqual(config.allowedTools, ["Xcode*"])
-        XCTAssertEqual(config.deniedTools, ["XcodeListWindows"])
-        XCTAssertTrue(config.toolFilter.isAllowed("XcodeOpenWorkspace"))
-        XCTAssertFalse(config.toolFilter.isAllowed("XcodeListWindows"))
+        #expect(config.allowedTools == ["Xcode*"])
+        #expect(config.deniedTools == ["XcodeListWindows"])
+        #expect(config.toolFilter.isAllowed("XcodeOpenWorkspace"))
+        #expect(!config.toolFilter.isAllowed("XcodeListWindows"))
         try config.validate()
 
         // 省略時は全許可
         let defaultConfig = try JSONDecoder().decode(BridgeConfig.self, from: Data("{}".utf8))
-        XCTAssertNil(defaultConfig.allowedTools)
-        XCTAssertEqual(defaultConfig.deniedTools, [])
-        XCTAssertTrue(defaultConfig.toolFilter.isAllowed("anything"))
+        #expect(defaultConfig.allowedTools == nil)
+        #expect(defaultConfig.deniedTools == [])
+        #expect(defaultConfig.toolFilter.isAllowed("anything"))
 
         // 空文字パターンはエラー
-        XCTAssertThrowsError(try BridgeConfig(allowedTools: [""]).validate())
-        XCTAssertThrowsError(try BridgeConfig(deniedTools: [" "]).validate())
+        #expect(throws: (any Error).self) { try BridgeConfig(allowedTools: [""]).validate() }
+        #expect(throws: (any Error).self) { try BridgeConfig(deniedTools: [" "]).validate() }
     }
 }

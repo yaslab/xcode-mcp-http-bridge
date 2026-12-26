@@ -1,5 +1,9 @@
 # AGENTS.md
 
+## テスト
+
+- テストは XCTest ではなく Swift Testing（`import Testing`、`@Test` / `#expect` / `#require`）で実装すること。
+
 ## コミット前
 
 - Swiftコードを変更した場合は、コミット前に `swift format` でフォーマットすること。設定はリポジトリルートの `.swift-format`（インデント4スペース、行長256）を使う。
