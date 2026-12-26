@@ -33,8 +33,8 @@ jobs:
       - name: Enable headless Xcode MCP
         run: |
           sudo xcrun mcp-server enable
-          sudo xcrun mcp-server allow-folder "$GITHUB_WORKSPACE" --always \
-            || sudo xcrun mcp-server allow-folder "$GITHUB_WORKSPACE" --for-24-hours
+          # 永続許可は避け、24時間許可だけを使う。
+          sudo xcrun mcp-server allow-folder "$GITHUB_WORKSPACE" --for-24-hours
           xcrun mcp-server status --format json || xcrun mcp-server status || true
 
       - name: Start bridge
@@ -63,6 +63,9 @@ jobs:
           SMOKE_CONTAINER_WORKSPACE: /workspaces/xcode-mcp-http-bridge
           SMOKE_REAL_WORKSPACE: ${{ github.workspace }}
           SMOKE_BUILD_TIMEOUT: "1500"
+          # 自動承認は既定無効。CIでは対象（ブリッジとこのワークスペース）を
+          # 確認できた保留だけを --for-24-hours で承認する。
+          SMOKE_AUTO_APPROVE: "1"
         run: bash scripts/xcode-mcp-smoke.sh
 
       - name: Diagnostics

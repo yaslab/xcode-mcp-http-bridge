@@ -125,18 +125,141 @@ class CheckResultTest(unittest.TestCase):
         self.assertEqual(self.check("not json\n"), 1)
 
 
-class PendingApprovalsTest(unittest.TestCase):
-    def test_known_arrays(self):
-        data = {
-            "permission": {
-                "pendingAgentApprovals": [{"id": "A-1", "status": "pending"}],
-                "pendingFolderApprovals": [{"id": "F-1", "status": "pending"}],
-                "permittedFolders": [{"id": "P-1", "subtreeRoot": "/repo"}],
+REAL_WORKSPACE = "/Users/runner/work/xcode-mcp-http-bridge/xcode-mcp-http-bridge"
+AGENT_PATH = REAL_WORKSPACE + "/.build/out/Products/Release/xcode-mcp-http-bridge"
+
+
+def agent_item(request_id, name="xcode-mcp-http-bridge", path=AGENT_PATH, status="pending"):
+    return {
+        "id": request_id,
+        "status": status,
+        "subject": {
+            "agent": {
+                "_0": {
+                    "name": name,
+                    "trust": {"unsigned": {"expiration": 819974916.06613, "path": path}},
+                }
             }
-        }
-        self.assertEqual(
-            smoke.pending_approvals(data), [("agent", "A-1"), ("folder", "F-1")]
+        },
+    }
+
+
+def folder_item(
+    request_id,
+    project_name="xcode-mcp-http-bridge",
+    subtree_root="/Users/runner/work/xcode-mcp-http-bridge",
+    status="pending",
+):
+    return {
+        "id": request_id,
+        "status": status,
+        "subject": {
+            "folder": {"_0": {"projectName": project_name, "subtreeRoot": subtree_root}}
+        },
+    }
+
+
+def status(agent_items=(), folder_items=(), **extra_permission):
+    permission = {
+        "enabled": True,
+        "pendingAgentApprovals": list(agent_items),
+        "pendingFolderApprovals": list(folder_items),
+        "permittedFolders": [{"id": "P-1", "subtreeRoot": REAL_WORKSPACE}],
+    }
+    permission.update(extra_permission)
+    return {"permission": permission}
+
+
+def approvable(data, baseline=(), agent_path="", real_workspace=REAL_WORKSPACE):
+    approved, skipped = smoke.approvable_requests(
+        data, set(baseline), "xcode-mcp-http-bridge", agent_path, real_workspace
+    )
+    return approved, skipped
+
+
+class ApprovableRequestsTest(unittest.TestCase):
+    def test_target_agent_and_folder_are_approved(self):
+        approved, skipped = approvable(status([agent_item("A-1")], [folder_item("F-1")]))
+        self.assertEqual(approved, [("agent", "A-1"), ("folder", "F-1")])
+        self.assertEqual(skipped, [])
+
+    def test_pre_existing_requests_are_excluded(self):
+        approved, skipped = approvable(
+            status([agent_item("A-1")], [folder_item("F-1")]), baseline=["A-1", "F-1"]
         )
+        self.assertEqual(approved, [])
+        self.assertEqual(len(skipped), 2)
+
+    def test_unrelated_agent_is_not_approved(self):
+        approved, _ = approvable(status([agent_item("A-1", name="some-other-agent",
+                                                      path="/tmp/some-other-agent")]))
+        self.assertEqual(approved, [])
+
+    def test_agent_outside_workspace_is_not_approved(self):
+        approved, _ = approvable(
+            status([agent_item("A-1", path="/tmp/xcode-mcp-http-bridge")])
+        )
+        self.assertEqual(approved, [])
+
+    def test_agent_path_override_allows_installed_bridge(self):
+        approved, _ = approvable(
+            status([agent_item("A-1", path="/opt/bridge/xcode-mcp-http-bridge")]),
+            agent_path="/opt/bridge/xcode-mcp-http-bridge",
+        )
+        self.assertEqual(approved, [("agent", "A-1")])
+
+    def test_agent_path_mismatch_is_not_approved(self):
+        approved, _ = approvable(
+            status([agent_item("A-1")]), agent_path="/opt/bridge/xcode-mcp-http-bridge"
+        )
+        self.assertEqual(approved, [])
+
+    def test_unrelated_folder_is_not_approved(self):
+        approved, _ = approvable(
+            status(folder_items=[folder_item("F-1", subtree_root="/Users/runner/other")])
+        )
+        self.assertEqual(approved, [])
+
+    def test_folder_with_other_project_name_is_not_approved(self):
+        approved, _ = approvable(
+            status(folder_items=[folder_item("F-1", project_name="other-project")])
+        )
+        self.assertEqual(approved, [])
+
+    def test_too_broad_folder_is_not_approved(self):
+        approved, _ = approvable(
+            status(folder_items=[folder_item("F-1", subtree_root="/")])
+        )
+        self.assertEqual(approved, [])
+
+    def test_folder_without_real_workspace_is_not_approved(self):
+        approved, _ = approvable(status(folder_items=[folder_item("F-1")]), real_workspace="")
+        self.assertEqual(approved, [])
+
+    def test_unknown_shape_is_not_approved(self):
+        # 旧実装は pending/request 系キー配下のUUIDを拾っていたが、今は拾わない。
+        data = status(
+            agent_items=[{"id": "A-1", "status": "pending", "subject": {"mystery": {}}}],
+            pendingRequests=[{"id": "11111111-2222-3333-4444-555555555555"}],
+        )
+        approved, skipped = approvable(data)
+        self.assertEqual(approved, [])
+        self.assertEqual([item_id for _label, item_id, _reason in skipped], ["A-1"])
+
+    def test_non_pending_status_is_not_approved(self):
+        approved, _ = approvable(status([agent_item("A-1", status="approved")]))
+        self.assertEqual(approved, [])
+
+    def test_missing_status_is_not_approved(self):
+        item = agent_item("A-1")
+        del item["status"]
+        approved, _ = approvable(status([item]))
+        self.assertEqual(approved, [])
+
+    def test_pending_ids_for_baseline(self):
+        data = status([agent_item("A-1"), agent_item("A-2", status="approved")],
+                      [folder_item("F-1")])
+        self.assertEqual(smoke.pending_ids(data), ["A-1", "F-1"])
 
 
 if __name__ == "__main__":

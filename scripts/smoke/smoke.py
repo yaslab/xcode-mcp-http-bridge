@@ -14,11 +14,17 @@
                                       "名前<TAB>arguments JSON" で出す
   extract-identifier FILE             応答から tabIdentifier 等を拾う（無ければ空）
   check-result FILE                   tools/call応答がエラーなら終了コード1
-  pending-approvals                   stdinの mcp-server status JSON から
-                                      保留中の承認を "種別<TAB>id" で出す
+  pending-ids                         stdinの mcp-server status JSON から
+                                      保留中の承認idを1行1件で出す（開始前スナップショット用）
+  approvable --baseline FILE --agent-name NAME [--agent-path PATH]
+             --real-workspace PATH
+                                      stdinの status JSON から、このスモークが
+                                      承認してよい保留だけを "種別<TAB>id" で出す。
+                                      対象外・識別できないものは理由をstderrに出して除く
 """
 
 import json
+import os
 import re
 import sys
 
@@ -153,61 +159,184 @@ def cmd_check_result(path):
     return 0
 
 
-UUID_RE = re.compile(
-    r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
-)
-
-
-def pending_approvals(data):
-    """status JSONから保留中の承認 [(種別, id), ...] を拾う。
+def _pending_items(data):
+    """既知の2配列から (種別, item) を列挙する。未知の形式は拾わない。
 
     実形式（2026-12-26のActions実行で確認）:
-      permission.pendingAgentApprovals[{id, status:"pending", subject:{agent:...}}]
-      permission.pendingFolderApprovals[{id, status:"pending", subject:{folder:{_0:{subtreeRoot}}}}]
+      permission.pendingAgentApprovals[].subject.agent._0.{name, trust.unsigned.path}
+      permission.pendingFolderApprovals[].subject.folder._0.{projectName, subtreeRoot}
       permission.permittedFolders[{id, subtreeRoot}]  <- 許可済み。承認対象ではない
-    permittedFolders にワークスペースがあっても、エージェント承認と
-    フォルダ承認（subtreeRootが親ディレクトリ）が別途保留になる。
-    まずこの2配列のidだけを拾い、形が変わって拾えなければ
-    pending/request系キー配下のUUIDへフォールバックする
-    （permitted* 配下はどちらでも拾わない）。
+    以前は形が変わった場合に pending/request系キー配下のUUIDを無条件に
+    拾っていたが、無関係な承認要求まで承認しかねないため廃止した。
     """
-    found = []
-    permission = data.get("permission") or {}
+    if not isinstance(data, dict):
+        return
+    permission = data.get("permission")
+    if not isinstance(permission, dict):
+        return
     for key, label in (("pendingAgentApprovals", "agent"), ("pendingFolderApprovals", "folder")):
-        for item in permission.get(key) or []:
-            if isinstance(item, dict) and item.get("id") and item.get("status", "pending") == "pending":
-                found.append((label, item["id"]))
-    if not found:
-        def walk(node, in_pending=False):
-            if isinstance(node, dict):
-                for k, v in node.items():
-                    lk = k.lower()
-                    if lk.startswith("permitted"):
-                        continue
-                    walk(v, in_pending or "pending" in lk or "request" in lk)
-            elif isinstance(node, list):
-                for v in node:
-                    walk(v, in_pending)
-            elif isinstance(node, str) and in_pending:
-                if UUID_RE.fullmatch(node):
-                    found.append(("pending", node))
+        items = permission.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, dict):
+                yield label, item
 
-        walk(data)
+
+def pending_ids(data):
+    """保留中（status == "pending"）の承認id一覧。開始前スナップショット用。"""
+    ids = []
+    for _label, item in _pending_items(data):
+        if item.get("status") == "pending" and isinstance(item.get("id"), str):
+            ids.append(item["id"])
+    return ids
+
+
+def _normalize_path(path):
+    return os.path.normpath(path) if isinstance(path, str) and path else ""
+
+
+def _is_within(path, root):
+    """path が root 自身かその配下か（パス要素単位）。どちらも絶対パス前提。"""
+    path, root = _normalize_path(path), _normalize_path(root)
+    if not path.startswith("/") or not root.startswith("/"):
+        return False
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _agent_rejection(item, agent_name, agent_path, real_workspace):
+    """対象エージェントでなければ理由を、対象なら None を返す。"""
+    subject = item.get("subject")
+    agent = subject.get("agent") if isinstance(subject, dict) else None
+    detail = agent.get("_0") if isinstance(agent, dict) else None
+    if not isinstance(detail, dict):
+        return "unrecognized agent subject shape"
+    if detail.get("name") != agent_name:
+        return f"agent name {detail.get('name')!r} != {agent_name!r}"
+    trust = detail.get("trust")
+    unsigned = trust.get("unsigned") if isinstance(trust, dict) else None
+    path = unsigned.get("path") if isinstance(unsigned, dict) else None
+    if not isinstance(path, str) or not path:
+        # 署名済み等でパスを確認できない形は識別できないものとして承認しない。
+        return "agent path not present in trust.unsigned.path"
+    if os.path.basename(path) != agent_name:
+        return f"agent path basename {os.path.basename(path)!r} != {agent_name!r}"
+    if agent_path:
+        if _normalize_path(path) != _normalize_path(agent_path):
+            return f"agent path {path!r} != expected {agent_path!r}"
+    elif real_workspace and not _is_within(path, real_workspace):
+        # 既定ではワークスペース配下でビルドされたブリッジだけを対象にする。
+        # 別の場所に置いたブリッジは --agent-path で明示すること。
+        return f"agent path {path!r} is outside the workspace {real_workspace!r}"
+    return None
+
+
+def _folder_rejection(item, real_workspace):
+    """対象フォルダでなければ理由を、対象なら None を返す。"""
+    if not real_workspace:
+        return "real workspace not given; cannot identify folder request"
+    subject = item.get("subject")
+    folder = subject.get("folder") if isinstance(subject, dict) else None
+    detail = folder.get("_0") if isinstance(folder, dict) else None
+    if not isinstance(detail, dict):
+        return "unrecognized folder subject shape"
+    subtree_root = detail.get("subtreeRoot")
+    project_name = detail.get("projectName")
+    if not isinstance(subtree_root, str) or not subtree_root.startswith("/"):
+        return "subtreeRoot missing or not absolute"
+    # "/" や単一要素のルートは広すぎるため対象にしない。
+    if len([c for c in _normalize_path(subtree_root).split("/") if c]) < 2:
+        return f"subtreeRoot {subtree_root!r} is too broad"
+    if not _is_within(real_workspace, subtree_root):
+        return f"subtreeRoot {subtree_root!r} does not contain workspace {real_workspace!r}"
+    if project_name != os.path.basename(_normalize_path(real_workspace)):
+        return f"projectName {project_name!r} != workspace name"
+    return None
+
+
+def approvable_requests(data, baseline_ids, agent_name, agent_path, real_workspace):
+    """承認してよい保留 [(種別, id), ...] と、除いたもの [(種別, id, 理由), ...]。
+
+    テスト開始前から存在した要求（baseline_ids）、対象エージェント／
+    対象フォルダと確認できない要求、未知の形式の要求は承認しない。
+    """
+    approved, skipped = [], []
     seen = set()
-    result = []
-    for label, request_id in found:
-        if request_id not in seen:
-            seen.add(request_id)
-            result.append((label, request_id))
-    return result
+    for label, item in _pending_items(data):
+        request_id = item.get("id")
+        if not isinstance(request_id, str) or not request_id:
+            skipped.append((label, repr(request_id), "id missing"))
+            continue
+        if request_id in seen:
+            continue
+        seen.add(request_id)
+        if item.get("status") != "pending":
+            skipped.append((label, request_id, f"status is {item.get('status')!r}, not pending"))
+            continue
+        if request_id in baseline_ids:
+            skipped.append((label, request_id, "already pending before the smoke test started"))
+            continue
+        if label == "agent":
+            reason = _agent_rejection(item, agent_name, agent_path, real_workspace)
+        else:
+            reason = _folder_rejection(item, real_workspace)
+        if reason:
+            skipped.append((label, request_id, reason))
+        else:
+            approved.append((label, request_id))
+    return approved, skipped
 
 
-def cmd_pending_approvals():
+def _load_status_stdin():
     try:
-        data = json.load(sys.stdin)
+        return json.load(sys.stdin)
     except Exception:
-        return 0
-    for label, request_id in pending_approvals(data):
+        return None
+
+
+def cmd_pending_ids():
+    data = _load_status_stdin()
+    if data is None:
+        print("[smoke] mcp-server status was not parseable JSON", file=sys.stderr)
+        return 1
+    for request_id in pending_ids(data):
+        print(request_id)
+    return 0
+
+
+def cmd_approvable(args):
+    options = {"--baseline": "", "--agent-name": "", "--agent-path": "", "--real-workspace": ""}
+    it = iter(args)
+    for arg in it:
+        if arg not in options:
+            print(f"unknown option: {arg}", file=sys.stderr)
+            return 2
+        options[arg] = next(it, "")
+    if not options["--agent-name"]:
+        print("--agent-name is required", file=sys.stderr)
+        return 2
+    baseline_ids = set()
+    if options["--baseline"]:
+        try:
+            with open(options["--baseline"], encoding="utf-8") as f:
+                baseline_ids = {line.strip() for line in f if line.strip()}
+        except OSError as e:
+            print(f"[smoke] cannot read baseline file: {e}", file=sys.stderr)
+            return 1
+    data = _load_status_stdin()
+    if data is None:
+        print("[smoke] mcp-server status was not parseable JSON; approving nothing", file=sys.stderr)
+        return 1
+    approved, skipped = approvable_requests(
+        data,
+        baseline_ids,
+        options["--agent-name"],
+        options["--agent-path"],
+        options["--real-workspace"],
+    )
+    for label, request_id, reason in skipped:
+        print(f"[smoke] not approving {label} request {request_id}: {reason}", file=sys.stderr)
+    for label, request_id in approved:
         print(label + "\t" + request_id)
     return 0
 
@@ -231,8 +360,10 @@ def main(argv):
         return cmd_extract_identifier(*args)
     if command == "check-result" and len(args) == 1:
         return cmd_check_result(*args)
-    if command == "pending-approvals" and not args:
-        return cmd_pending_approvals()
+    if command == "pending-ids" and not args:
+        return cmd_pending_ids()
+    if command == "approvable":
+        return cmd_approvable(args)
     print(f"unknown command or bad arguments: {argv[1:]}", file=sys.stderr)
     return 2
 

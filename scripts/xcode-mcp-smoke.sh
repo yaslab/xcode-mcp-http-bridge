@@ -6,6 +6,12 @@
 # ワークスペースはコンテナ側パス（SMOKE_CONTAINER_WORKSPACE）で開き、
 # ブリッジのパスマッピングで実パスへ変換されることを確認する。
 # 承認待ちが出たら mcp-server status から保留を拾って承認し、リトライする。
+# ただし自動承認は既定で無効。SMOKE_AUTO_APPROVE=1 のときだけ、テスト開始前
+# からあった要求を除き、対象エージェント（SMOKE_AGENT_NAME、既定
+# xcode-mcp-http-bridge。パスは SMOKE_REAL_WORKSPACE 配下か SMOKE_AGENT_PATH
+# と一致するもの）と対象フォルダ（SMOKE_REAL_WORKSPACE を含む subtreeRoot で
+# projectName が一致するもの）と確認できた要求だけを --for-24-hours で承認する。
+# 識別できない要求や未知の形式の要求は承認しない。永続承認（--always）は使わない。
 # permittedFolders にワークスペースが入っていても、エージェント承認
 # （pendingAgentApprovals）とフォルダ承認（pendingFolderApprovals、
 # subtreeRoot が親ディレクトリの場合がある）は別途必要なことがある。
@@ -25,31 +31,70 @@ REAL_WORKSPACE="${SMOKE_REAL_WORKSPACE:-}"
 BUILD_TIMEOUT="${SMOKE_BUILD_TIMEOUT:-1200}"
 # 承認待ち時のツール呼び出しの最大試行回数（初回を含む）。
 APPROVAL_ATTEMPTS="${SMOKE_APPROVAL_ATTEMPTS:-5}"
+AUTO_APPROVE="${SMOKE_AUTO_APPROVE:-0}"
+AGENT_NAME="${SMOKE_AGENT_NAME:-xcode-mcp-http-bridge}"
+AGENT_PATH="${SMOKE_AGENT_PATH:-}"
+# テスト開始前に保留中だった承認idのスナップショット。取得できなければ
+# 自動承認はしない（開始前からあった無関係な要求と区別できないため）。
+BASELINE_FILE="$WORKDIR/pending-baseline.txt"
+BASELINE_CAPTURED=0
 mkdir -p "$WORKDIR"
 
 log() { echo "[smoke] $*" >&2; }
 
-# 直近の approve_pending で承認を試みた件数。
+# 直近の approve_pending で承認に成功した件数。
 APPROVED_COUNT=0
 
-# 保留中の承認リクエストをすべて承認する。未署名では --always が通らない
-# 可能性があるため、失敗したら --for-24-hours にフォールバックする。
-# 承認を1件以上試みたら終了コード0、保留が無ければ1。
+# テスト開始前に保留中だった承認idを記録する。承認待ちが起きる前に
+# 呼ぶこと。取得に失敗したら BASELINE_CAPTURED=0 のままにし、
+# approve_pending は何も承認しない。
+capture_pending_baseline() {
+  local status_json
+  BASELINE_CAPTURED=0
+  status_json="$(xcrun mcp-server status --format json 2>/dev/null || true)"
+  [ -n "$status_json" ] || { log "could not read mcp-server status for the approval baseline"; return 1; }
+  echo "$status_json" > "$WORKDIR/mcp-server-status-baseline.json"
+  if printf '%s' "$status_json" | python3 "$SMOKE_PY" pending-ids > "$BASELINE_FILE"; then
+    BASELINE_CAPTURED=1
+    log "approval baseline: $(grep -c . "$BASELINE_FILE" || true) request(s) already pending before the smoke test"
+  else
+    log "could not parse mcp-server status for the approval baseline"
+    return 1
+  fi
+}
+
+# 保留中の承認のうち、このスモークの対象と確認できたものだけを承認する。
+# 自動承認は SMOKE_AUTO_APPROVE=1 のときだけ行う（ローカル実行では既定無効）。
+# 永続承認を避けるため --for-24-hours のみ使い、--always へは
+# フォールバックしない。1件以上承認できたら終了コード0、それ以外は1。
 approve_pending() {
   local status_json ids kind id
   APPROVED_COUNT=0
+  if [ "$AUTO_APPROVE" != "1" ]; then
+    log "auto-approve is disabled (set SMOKE_AUTO_APPROVE=1 to enable); approve the pending request manually via Xcode or 'xcrun mcp-server approve <id> --for-24-hours'"
+    return 1
+  fi
+  if [ "$BASELINE_CAPTURED" != "1" ]; then
+    log "approval baseline was not captured; refusing to auto-approve (cannot tell pre-existing requests apart)"
+    return 1
+  fi
   status_json="$(xcrun mcp-server status --format json 2>/dev/null || true)"
   [ -n "$status_json" ] || return 1
   echo "$status_json" > "$WORKDIR/mcp-server-status.json"
-  # 保留の拾い方は scripts/smoke/smoke.py の pending_approvals を参照。
-  ids="$(printf '%s' "$status_json" | python3 "$SMOKE_PY" pending-approvals 2>/dev/null || true)"
+  # 対象の判定は scripts/smoke/smoke.py の approvable_requests を参照。
+  # 対象外・識別できない要求は理由付きでstderr（ログ）に出て、承認されない。
+  ids="$(printf '%s' "$status_json" | python3 "$SMOKE_PY" approvable \
+    --baseline "$BASELINE_FILE" \
+    --agent-name "$AGENT_NAME" \
+    --agent-path "$AGENT_PATH" \
+    --real-workspace "$REAL_WORKSPACE" || true)"
   while IFS="$(printf '\t')" read -r kind id; do
     [ -n "$id" ] || continue
-    APPROVED_COUNT=$((APPROVED_COUNT + 1))
-    log "approving pending $kind request: $id"
-    if ! sudo xcrun mcp-server approve "$id" --always; then
-      log "--always failed (unsigned bridge?), falling back to --for-24-hours"
-      sudo xcrun mcp-server approve "$id" --for-24-hours || log "approve failed for $id"
+    log "approving pending $kind request: $id (--for-24-hours)"
+    if sudo xcrun mcp-server approve "$id" --for-24-hours; then
+      APPROVED_COUNT=$((APPROVED_COUNT + 1))
+    else
+      log "approve failed for $id (not falling back to --always)"
     fi
   done <<EOF
 $ids
@@ -171,6 +216,8 @@ check_tool_result() {
 }
 
 main() {
+  # 承認待ちが起きる前に、開始前から保留中だった要求を記録しておく。
+  capture_pending_baseline || true
   log "waiting for bridge health"
   for _ in $(seq 1 30); do
     if curl -sf --max-time 2 "$BASE/health" >/dev/null 2>&1; then
