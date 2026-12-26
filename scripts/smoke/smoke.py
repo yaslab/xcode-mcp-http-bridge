@@ -6,14 +6,18 @@
 
 サブコマンド:
   build-tool-call ID NAME ARGS_JSON   tools/call のJSON-RPCリクエストを出す
-  extract-json FILE                   SSE応答から最後のJSONペイロードを出す
+  extract-response FILE --request-id ID
+                                      SSE応答からID一致の最終レスポンスJSONを出す
   list-tools FILE                     tools/list結果（JSON）のツール一覧を出す
   pick-readonly-tool FILE             安全な読み取り系ツール名を出す（無ければ空）
   plan-tool-call FILE CANDIDATES PATH IDVALUE
                                       候補ツールとinputSchemaに合わせた引数を
                                       "名前<TAB>arguments JSON" で出す
   extract-identifier FILE             応答から tabIdentifier 等を拾う（無ければ空）
-  check-result FILE                   tools/call応答がエラーなら終了コード1
+  check-result FILE --request-id ID --curl-exit N --http-code N [--expected-http N]
+                                      成功条件（curl正常終了・HTTPステータス・
+                                      ID一致の最終レスポンス・errorなし・resultあり・
+                                      isErrorでない）を満たさなければ終了コード1
   pending-ids                         stdinの mcp-server status JSON から
                                       保留中の承認idを1行1件で出す（開始前スナップショット用）
   approvable --baseline FILE --agent-name NAME [--agent-path PATH]
@@ -34,32 +38,156 @@ def read_text(path):
         return f.read()
 
 
-def last_json_payload(text):
-    last = ""
+def parse_payloads(text):
+    """SSE（または素のJSON行）応答からJSONペイロード一覧を取り出す。
+
+    戻り値は (dictの一覧, パースできなかったペイロードの一覧)。
+    keep-aliveコメントや空のdata:は無視する。途中で切れたJSONは
+    パースエラーとして返す（成功扱いにしないため）。
+    """
+    payloads, errors = [], []
+    data_lines = []
+
+    def flush():
+        if not data_lines:
+            return
+        payload = "\n".join(data_lines).strip()
+        data_lines.clear()
+        if not payload:
+            return
+        try:
+            parsed = json.loads(payload)
+        except Exception:
+            errors.append(payload)
+            return
+        if isinstance(parsed, dict):
+            payloads.append(parsed)
+        else:
+            errors.append(payload)
+
     for line in text.splitlines():
-        line = line.strip()
         if line.startswith("data:"):
-            payload = line[5:].strip()
-            if payload:
-                last = payload
+            value = line[5:]
+            if value.startswith(" "):
+                value = value[1:]
+            data_lines.append(value)
+        elif line == "":
+            flush()
+        elif line.startswith(":"):
+            continue  # keep-aliveコメント
         elif line.startswith("{"):
-            last = line
-    return last
+            flush()
+            data_lines.append(line)
+            flush()
+        # event: / id: / retry: などは無視する
+    flush()
+    return payloads, errors
 
 
-def cmd_build_tool_call(request_id, name, args_json):
-    print(json.dumps({
-        "jsonrpc": "2.0",
-        "id": int(request_id),
-        "method": "tools/call",
-        "params": {"name": name, "arguments": json.loads(args_json)},
-    }))
+def final_response(payloads, request_id):
+    """リクエストIDに一致する最終レスポンス（resultかerrorを持つもの）。
+
+    進捗通知（notifications/progress等、methodを持つ）は対象にしない。
+    """
+    matches = [
+        payload
+        for payload in payloads
+        if "method" not in payload
+        and str(payload.get("id")) == str(request_id)
+        and ("result" in payload or "error" in payload)
+    ]
+    return matches[-1] if matches else None
+
+
+def check_result(text, request_id, curl_exit, http_code, expected_http=200):
+    """成功条件を満たさない理由の一覧を返す。空なら成功。
+
+    条件: curl正常終了、HTTPステータスが期待値、リクエストID一致の
+    最終レスポンスが存在、errorなし、result存在、isErrorでないこと。
+    進捗通知だけの応答や途中切断は成功にならない。
+    """
+    reasons = []
+    if curl_exit != 0:
+        reasons.append(f"curl exited with code {curl_exit} (timeout or truncated transfer?)")
+    if http_code != expected_http:
+        reasons.append(f"HTTP status {http_code}, expected {expected_http}")
+    payloads, errors = parse_payloads(text)
+    if errors:
+        reasons.append(f"{len(errors)} unparseable payload(s) in response (truncated?): {errors[0][:200]!r}")
+    response = final_response(payloads, request_id)
+    if response is None:
+        seen = [
+            payload.get("method") or f"id={payload.get('id')!r}"
+            for payload in payloads
+        ]
+        reasons.append(
+            f"no final response for request id {request_id} (saw: {seen or 'nothing'})"
+        )
+        return reasons
+    if "error" in response:
+        reasons.append(f"JSON-RPC error: {json.dumps(response['error'])[:500]}")
+    result = response.get("result")
+    if not isinstance(result, dict):
+        reasons.append("final response has no result object")
+    elif result.get("isError"):
+        reasons.append(f"tool returned isError: {json.dumps(result)[:800]}")
+    return reasons
+
+
+def _parse_options(args, known):
+    options = dict.fromkeys(known, "")
+    positional = []
+    it = iter(args)
+    for arg in it:
+        if arg in known:
+            options[arg] = next(it, "")
+        elif arg.startswith("--"):
+            return None, None
+        else:
+            positional.append(arg)
+    return positional, options
+
+
+def cmd_extract_response(args):
+    positional, options = _parse_options(args, ["--request-id"])
+    if positional is None or len(positional) != 1 or not options["--request-id"]:
+        print("usage: extract-response FILE --request-id ID", file=sys.stderr)
+        return 2
+    payloads, _errors = parse_payloads(read_text(positional[0]))
+    response = final_response(payloads, options["--request-id"])
+    if response is None:
+        print(f"[smoke] no final response for request id {options['--request-id']}", file=sys.stderr)
+        return 1
+    print(json.dumps(response))
     return 0
 
 
-def cmd_extract_json(path):
-    print(last_json_payload(read_text(path)))
-    return 0
+def cmd_check_result(args):
+    positional, options = _parse_options(
+        args, ["--request-id", "--curl-exit", "--http-code", "--expected-http"]
+    )
+    if (
+        positional is None
+        or len(positional) != 1
+        or not options["--request-id"]
+        or not options["--curl-exit"]
+        or not options["--http-code"]
+    ):
+        print(
+            "usage: check-result FILE --request-id ID --curl-exit N --http-code N [--expected-http N]",
+            file=sys.stderr,
+        )
+        return 2
+    reasons = check_result(
+        read_text(positional[0]),
+        options["--request-id"],
+        int(options["--curl-exit"]),
+        int(options["--http-code"]),
+        int(options["--expected-http"] or 200),
+    )
+    for reason in reasons:
+        print(f"[smoke] check failed: {reason}", file=sys.stderr)
+    return 1 if reasons else 0
 
 
 def load_tools(path):
@@ -140,22 +268,6 @@ def extract_identifier(text):
 
 def cmd_extract_identifier(path):
     print(extract_identifier(read_text(path)))
-    return 0
-
-
-def cmd_check_result(path):
-    try:
-        data = json.loads(last_json_payload(read_text(path)))
-    except Exception:
-        print("[smoke] response not parseable", file=sys.stderr)
-        return 1
-    if "error" in data:
-        print("[smoke] JSON-RPC error:", json.dumps(data["error"])[:500], file=sys.stderr)
-        return 1
-    result = data.get("result") or {}
-    if result.get("isError"):
-        print("[smoke] tool returned isError:", json.dumps(result)[:800], file=sys.stderr)
-        return 1
     return 0
 
 
@@ -348,8 +460,8 @@ def main(argv):
     command, args = argv[1], argv[2:]
     if command == "build-tool-call" and len(args) == 3:
         return cmd_build_tool_call(*args)
-    if command == "extract-json" and len(args) == 1:
-        return cmd_extract_json(*args)
+    if command == "extract-response":
+        return cmd_extract_response(args)
     if command == "list-tools" and len(args) == 1:
         return cmd_list_tools(*args)
     if command == "pick-readonly-tool" and len(args) == 1:
@@ -358,8 +470,8 @@ def main(argv):
         return cmd_plan_tool_call(*args)
     if command == "extract-identifier" and len(args) == 1:
         return cmd_extract_identifier(*args)
-    if command == "check-result" and len(args) == 1:
-        return cmd_check_result(*args)
+    if command == "check-result":
+        return cmd_check_result(args)
     if command == "pending-ids" and not args:
         return cmd_pending_ids()
     if command == "approvable":

@@ -4,22 +4,12 @@
   python3 -m unittest discover -s scripts/smoke
 """
 
-import json
 import os
 import sys
-import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import smoke  # noqa: E402
-
-
-def write_temp(testcase, content):
-    fd, path = tempfile.mkstemp()
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(content)
-    testcase.addCleanup(os.unlink, path)
-    return path
 
 
 TOOLS = [
@@ -71,26 +61,28 @@ class PlanToolCallTest(unittest.TestCase):
         self.assertIsNone(smoke.plan_tool_call(TOOLS, ["NoSuchTool"], "/p", ""))
 
 
-class ExtractTest(unittest.TestCase):
-    def test_last_json_payload_from_sse(self):
-        text = (
-            "id: n1_1\n"
-            "event: message\n"
-            'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{}}\n'
-            "\n"
-            ": keep-alive\n"
-            "data: \n"
-            'data: {"jsonrpc":"2.0","id":4,"result":{"content":[]}}\n'
-        )
-        self.assertEqual(
-            json.loads(smoke.last_json_payload(text))["id"], 4
-        )
+PROGRESS = (
+    "id: n4_1\n"
+    "event: message\n"
+    'data: {"jsonrpc":"2.0","method":"notifications/progress",'
+    '"params":{"progressToken":4,"progress":1}}\n'
+    "\n"
+    ": keep-alive\n"
+)
+OK_RESULT = 'data: {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"ok"}]}}\n'
 
-    def test_last_json_payload_plain_json(self):
-        self.assertEqual(
-            smoke.last_json_payload('{"jsonrpc":"2.0","id":2,"result":{}}\n'),
-            '{"jsonrpc":"2.0","id":2,"result":{}}',
-        )
+
+class ExtractTest(unittest.TestCase):
+    def test_parse_payloads_from_sse(self):
+        payloads, errors = smoke.parse_payloads(PROGRESS + OK_RESULT)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(payloads), 2)
+        self.assertEqual(smoke.final_response(payloads, 4)["id"], 4)
+
+    def test_parse_payloads_plain_json(self):
+        payloads, errors = smoke.parse_payloads('{"jsonrpc":"2.0","id":2,"result":{}}\n')
+        self.assertEqual(errors, [])
+        self.assertEqual(payloads[0]["id"], 2)
 
     def test_extract_identifier(self):
         self.assertEqual(
@@ -100,29 +92,53 @@ class ExtractTest(unittest.TestCase):
 
 
 class CheckResultTest(unittest.TestCase):
-    def check(self, content):
-        return smoke.cmd_check_result(write_temp(self, content))
+    def reasons(self, text, request_id=4, curl_exit=0, http_code=200):
+        return smoke.check_result(text, request_id, curl_exit, http_code)
 
     def test_ok(self):
-        self.assertEqual(
-            self.check('data: {"jsonrpc":"2.0","id":4,"result":{"content":[]}}\n'), 0
-        )
+        self.assertEqual(self.reasons(OK_RESULT), [])
 
-    def test_is_error(self):
-        self.assertEqual(
-            self.check(
-                'data: {"jsonrpc":"2.0","id":4,"result":{"isError":true,"content":[]}}\n'
-            ),
-            1,
-        )
+    def test_progress_only_is_not_success(self):
+        self.assertNotEqual(self.reasons(PROGRESS), [])
+
+    def test_progress_then_ok(self):
+        self.assertEqual(self.reasons(PROGRESS + OK_RESULT), [])
+
+    def test_different_id_is_not_success(self):
+        other = OK_RESULT.replace('"id":4', '"id":99')
+        self.assertNotEqual(self.reasons(PROGRESS + other), [])
 
     def test_jsonrpc_error(self):
-        self.assertEqual(
-            self.check('data: {"jsonrpc":"2.0","id":4,"error":{"code":-1}}\n'), 1
-        )
+        text = 'data: {"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"boom"}}\n'
+        self.assertNotEqual(self.reasons(text), [])
 
-    def test_unparseable(self):
-        self.assertEqual(self.check("not json\n"), 1)
+    def test_is_error(self):
+        text = (
+            'data: {"jsonrpc":"2.0","id":4,"result":{"isError":true,'
+            '"content":[{"type":"text","text":"failed"}]}}\n'
+        )
+        self.assertNotEqual(self.reasons(text), [])
+
+    def test_curl_timeout_is_not_success(self):
+        # curl --max-time 超過は終了コード28。最終レスポンスがあっても失敗。
+        self.assertNotEqual(self.reasons(OK_RESULT, curl_exit=28), [])
+        self.assertNotEqual(self.reasons(PROGRESS, curl_exit=28, http_code=200), [])
+
+    def test_truncated_response_is_not_success(self):
+        # 途中切断: 最終レスポンスのJSONが途中で終わっている。
+        truncated = PROGRESS + 'data: {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"te'
+        self.assertNotEqual(self.reasons(truncated, curl_exit=18), [])
+        self.assertNotEqual(self.reasons(truncated), [])
+
+    def test_http_status_mismatch(self):
+        self.assertNotEqual(self.reasons(OK_RESULT, http_code=500), [])
+        self.assertNotEqual(self.reasons("", http_code=404), [])
+
+    def test_missing_result(self):
+        self.assertNotEqual(self.reasons('data: {"jsonrpc":"2.0","id":4}\n'), [])
+
+    def test_empty_response(self):
+        self.assertNotEqual(self.reasons(""), [])
 
 
 REAL_WORKSPACE = "/Users/runner/work/xcode-mcp-http-bridge/xcode-mcp-http-bridge"

@@ -42,6 +42,12 @@ mkdir -p "$WORKDIR"
 
 log() { echo "[smoke] $*" >&2; }
 
+# 直近のcurl実行のHTTPステータスと終了コード。コマンド置換で関数を呼ぶと
+# サブシェルになって値が戻らないため、post / call_tool_stream は標準出力へ
+# 出さずこのグローバルへ入れる。check_tool_result が両方を判定に使う。
+LAST_HTTP_CODE=000
+LAST_CURL_EXIT=0
+
 # 直近の approve_pending で承認に成功した件数。
 APPROVED_COUNT=0
 
@@ -111,26 +117,29 @@ is_approval_pending() {
 
 # initializeを試み、成功したらセッションIDを標準出力へ出す。
 # 承認待ちで失敗する間は承認＋リトライを繰り返す。
+# 注意: 標準出力はセッションID専用なので、ログはすべてstderrへ出す。
+# LAST_HTTP_CODE / LAST_CURL_EXIT はコマンド置換のサブシェル内でのみ
+# 使う（initialize 自体がコマンド置換で呼ばれるため外へは伝わらない）。
 initialize() {
-  local attempt headers body code session
+  local attempt headers body session
   for attempt in 1 2 3 4 5; do
     headers="$WORKDIR/init-headers.txt"
     body="$WORKDIR/init-body.txt"
-    code="$(curl -s -o "$body" -D "$headers" -w '%{http_code}' --max-time 90 \
+    LAST_HTTP_CODE="$(curl -s -o "$body" -D "$headers" -w '%{http_code}' --max-time 90 \
       -X POST "$BASE/mcp" \
       -H 'Content-Type: application/json' \
       -H 'Accept: application/json, text/event-stream' \
-      -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"actions-smoke","version":"1"}}}' \
-      || echo 000)"
-    log "initialize attempt $attempt: HTTP $code"
+      -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"actions-smoke","version":"1"}}}')"
+    LAST_CURL_EXIT=$?
+    log "initialize attempt $attempt: HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
     cat "$body" >&2 || true
-    if [ "$code" = "200" ]; then
+    if check_tool_result "$body" 1; then
       session="$(tr -d '\r' < "$headers" | awk 'tolower($0) ~ /^mcp-session-id:/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }')"
       if [ -n "$session" ]; then
         printf '%s' "$session"
         return 0
       fi
-      log "initialize returned 200 but no Mcp-Session-Id header"
+      log "initialize succeeded but no Mcp-Session-Id header"
     fi
     approve_pending >&2 || true
     sleep 5
@@ -140,32 +149,30 @@ initialize() {
 
 post() {
   # $1: session id, $2: JSON body, $3: 出力ファイル, $4: タイムアウト秒（省略時120）
-  curl -s -o "$3" -w '%{http_code}' --max-time "${4:-120}" \
+  # 結果は LAST_HTTP_CODE / LAST_CURL_EXIT に入る。
+  LAST_HTTP_CODE="$(curl -s -o "$3" -w '%{http_code}' --max-time "${4:-120}" \
     -X POST "$BASE/mcp" \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
     -H "Mcp-Session-Id: $1" \
-    -d "$2" || echo 000
+    -d "$2")"
+  LAST_CURL_EXIT=$?
 }
-
-# SSE応答（data: {...}）から最後のJSONを取り出す
-extract_json() {
-  python3 "$SMOKE_PY" extract-json "$1"
-}
-
 
 # tools/callをSSEストリームで実行し、進捗通知をログに出しながら応答を保存する。
 # $1: session, $2: id, $3: tool name, $4: arguments JSON, $5: 出力ファイル, $6: タイムアウト秒
+# 結果は LAST_HTTP_CODE / LAST_CURL_EXIT に入る。
 call_tool_stream() {
   local body
   body="$(python3 "$SMOKE_PY" build-tool-call "$2" "$3" "$4")"
   log "tools/call $3 arguments=$4"
-  curl -sN --max-time "$6" -o "$5" -w '%{http_code}' \
+  LAST_HTTP_CODE="$(curl -sN --max-time "$6" -o "$5" -w '%{http_code}' \
     -X POST "$BASE/mcp" \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
     -H "Mcp-Session-Id: $1" \
-    -d "$body" || echo 000
+    -d "$body")"
+  LAST_CURL_EXIT=$?
   # 進捗通知（notifications/progress等）をログへ
   grep -a '"method":"notifications/' "$5" | head -20 >&2 || true
 }
@@ -173,26 +180,25 @@ call_tool_stream() {
 # tools/callを実行し、承認待ちエラーなら保留を承認してリトライする。
 # 承認はエージェント／フォルダで複数件あり得るため、承認待ちが
 # 解消するまで最大 APPROVAL_ATTEMPTS 回試行する。引数は
-# call_tool_stream と同じ。標準出力は最終試行のHTTPステータス。
+# call_tool_stream と同じ。最終試行の結果は LAST_HTTP_CODE /
+# LAST_CURL_EXIT に入る。
 call_tool_with_approval_retry() {
-  local attempt code
+  local attempt
   for attempt in $(seq 1 "$APPROVAL_ATTEMPTS"); do
-    code="$(call_tool_stream "$@")"
-    if ! is_approval_pending "$5"; then
-      printf '%s' "$code"
+    call_tool_stream "$@"
+    if [ "$LAST_CURL_EXIT" != "0" ] || [ "$LAST_HTTP_CODE" != "200" ] || ! is_approval_pending "$5"; then
       return 0
     fi
-    log "tools/call $3 is waiting for approval (attempt $attempt/$APPROVAL_ATTEMPTS): HTTP $code"
+    log "tools/call $3 is waiting for approval (attempt $attempt/$APPROVAL_ATTEMPTS): HTTP $LAST_HTTP_CODE"
     cat "$5" >&2; echo >&2
     if [ "$attempt" -ge "$APPROVAL_ATTEMPTS" ]; then
       log "approval still pending after $APPROVAL_ATTEMPTS attempts"
-      printf '%s' "$code"
       return 0
     fi
     if approve_pending >&2; then
       log "approved $APPROVED_COUNT pending request(s); retrying tools/call $3"
     else
-      log "no pending approval found in mcp-server status; retrying anyway"
+      log "no approvable pending request was approved; retrying anyway"
     fi
     sleep 5
   done
@@ -210,9 +216,16 @@ extract_identifier() {
   python3 "$SMOKE_PY" extract-identifier "$1"
 }
 
-# tools/call応答がエラーかどうか。エラーなら終了コード1。
+# 直近のcurl実行が成功条件を満たすか。満たさなければ終了コード1。
+# $1: 応答ファイル, $2: リクエストID。条件は curl正常終了・HTTP 200・
+# ID一致の最終レスポンス存在・errorなし・result存在・isErrorでないこと
+# （scripts/smoke/smoke.py の check_result）。進捗通知だけの応答や
+# curlのタイムアウト／途中切断は成功にならない。
 check_tool_result() {
-  python3 "$SMOKE_PY" check-result "$1"
+  python3 "$SMOKE_PY" check-result "$1" \
+    --request-id "$2" \
+    --curl-exit "$LAST_CURL_EXIT" \
+    --http-code "$LAST_HTTP_CODE"
 }
 
 main() {
@@ -231,26 +244,39 @@ main() {
   session="$(initialize)" || { log "initialize failed"; return 1; }
   log "session: $session"
 
-  local code
-  code="$(post "$session" '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$WORKDIR/initialized-body.txt")"
-  log "notifications/initialized: HTTP $code"
+  post "$session" '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$WORKDIR/initialized-body.txt"
+  log "notifications/initialized: HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
+  if [ "$LAST_CURL_EXIT" != "0" ]; then
+    log "notifications/initialized failed: curl exit $LAST_CURL_EXIT"
+    return 1
+  fi
+  case "$LAST_HTTP_CODE" in
+    200|202|204) ;;
+    *) log "notifications/initialized failed: HTTP $LAST_HTTP_CODE"; cat "$WORKDIR/initialized-body.txt"; return 1 ;;
+  esac
 
-  code="$(post "$session" '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' "$WORKDIR/tools-list.txt")"
-  log "tools/list: HTTP $code"
-  extract_json "$WORKDIR/tools-list.txt" > "$WORKDIR/tools-list.json"
+  post "$session" '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' "$WORKDIR/tools-list.txt"
+  log "tools/list: HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
+  if ! check_tool_result "$WORKDIR/tools-list.txt" 2; then
+    log "tools/list failed (see above)"
+    cat "$WORKDIR/tools-list.txt"
+    return 1
+  fi
+  python3 "$SMOKE_PY" extract-response "$WORKDIR/tools-list.txt" --request-id 2 > "$WORKDIR/tools-list.json" \
+    || { log "tools/list response had no final response"; cat "$WORKDIR/tools-list.txt"; return 1; }
   python3 "$SMOKE_PY" list-tools "$WORKDIR/tools-list.json" || { log "tools/list response was not parseable"; cat "$WORKDIR/tools-list.txt"; return 1; }
 
   # 安全な読み取り系ツールを1つ呼ぶ。無ければ警告のみでスキップ。
   local tool
   tool="$(python3 "$SMOKE_PY" pick-readonly-tool "$WORKDIR/tools-list.json")"
   if [ -n "$tool" ]; then
-    code="$(call_tool_with_approval_retry "$session" 3 "$tool" '{}' "$WORKDIR/tools-call.txt" 120)"
-    log "tools/call $tool: HTTP $code"
+    call_tool_with_approval_retry "$session" 3 "$tool" '{}' "$WORKDIR/tools-call.txt" 120
+    log "tools/call $tool: HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
     cat "$WORKDIR/tools-call.txt"
     echo
     # ここでの失敗では止めない（後段の開く/ビルドで表面化する）が、
     # エラー内容はログに残す。
-    check_tool_result "$WORKDIR/tools-call.txt" || log "WARNING: read-only tools/call $tool failed (see above); continuing"
+    check_tool_result "$WORKDIR/tools-call.txt" 3 || log "WARNING: read-only tools/call $tool failed (see above); continuing"
   else
     log "WARNING: no known read-only tool (XcodeListWindows etc.) in tools/list; skipping tools/call"
   fi
@@ -266,10 +292,10 @@ main() {
     # ディレクトリや Package.swift を開けるかは承認後に判明するため、
     # 承認リトライを通したうえで、開けなかった場合はエラー内容を
     # ログに残して失敗させる（check_tool_result が isError 本文を出す）。
-    code="$(call_tool_with_approval_retry "$session" 4 "$open_tool" "$open_args" "$WORKDIR/open-workspace.txt" 300)"
-    log "tools/call $open_tool: HTTP $code"
+    call_tool_with_approval_retry "$session" 4 "$open_tool" "$open_args" "$WORKDIR/open-workspace.txt" 300
+    log "tools/call $open_tool: HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
     cat "$WORKDIR/open-workspace.txt"; echo
-    if ! check_tool_result "$WORKDIR/open-workspace.txt"; then
+    if ! check_tool_result "$WORKDIR/open-workspace.txt" 4; then
       if is_approval_pending "$WORKDIR/open-workspace.txt"; then
         log "open workspace failed: approval still pending after retries (see error above)"
         return 1
@@ -280,10 +306,10 @@ main() {
       log "retrying open with $CONTAINER_WORKSPACE/Package.swift"
       plan="$(plan_tool_call "XcodeOpenWorkspace,OpenWorkspace,XcodeOpenProject,OpenProject" "$CONTAINER_WORKSPACE/Package.swift" "")" || return 1
       open_args="$(printf '%s' "$plan" | cut -f2)"
-      code="$(call_tool_with_approval_retry "$session" 5 "$open_tool" "$open_args" "$WORKDIR/open-workspace.txt" 300)"
-      log "tools/call $open_tool (Package.swift): HTTP $code"
+      call_tool_with_approval_retry "$session" 5 "$open_tool" "$open_args" "$WORKDIR/open-workspace.txt" 300
+      log "tools/call $open_tool (Package.swift): HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
       cat "$WORKDIR/open-workspace.txt"; echo
-      check_tool_result "$WORKDIR/open-workspace.txt" || { log "open workspace failed for both directory and Package.swift (errors above; directory response in open-workspace-directory.txt)"; return 1; }
+      check_tool_result "$WORKDIR/open-workspace.txt" 5 || { log "open workspace failed for both directory and Package.swift (errors above; directory response in open-workspace-directory.txt)"; return 1; }
     fi
     identifier="$(extract_identifier "$WORKDIR/open-workspace.txt")"
     log "workspace identifier: ${identifier:-<none>}"
@@ -299,15 +325,15 @@ main() {
       || { log "no build tool found"; return 1; }
     build_tool="$(printf '%s' "$plan" | cut -f1)"
     build_args="$(printf '%s' "$plan" | cut -f2)"
-    code="$(call_tool_with_approval_retry "$session" 6 "$build_tool" "$build_args" "$WORKDIR/build.txt" "$BUILD_TIMEOUT")"
-    log "tools/call $build_tool: HTTP $code"
+    call_tool_with_approval_retry "$session" 6 "$build_tool" "$build_args" "$WORKDIR/build.txt" "$BUILD_TIMEOUT"
+    log "tools/call $build_tool: HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
     tail -c 4000 "$WORKDIR/build.txt"; echo
-    if ! check_tool_result "$WORKDIR/build.txt"; then
+    if ! check_tool_result "$WORKDIR/build.txt" 6; then
       log "build failed; fetching build log if available"
       plan="$(plan_tool_call "GetBuildLog,XcodeGetBuildLog,BuildLog" "$CONTAINER_WORKSPACE" "$identifier" || true)"
       if [ -n "$plan" ]; then
-        code="$(call_tool_with_approval_retry "$session" 7 "$(printf '%s' "$plan" | cut -f1)" "$(printf '%s' "$plan" | cut -f2)" "$WORKDIR/build-log.txt" 300)"
-        log "build log: HTTP $code"
+        call_tool_with_approval_retry "$session" 7 "$(printf '%s' "$plan" | cut -f1)" "$(printf '%s' "$plan" | cut -f2)" "$WORKDIR/build-log.txt" 300
+        log "build log: HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
         tail -c 8000 "$WORKDIR/build-log.txt"; echo
       fi
       return 1
