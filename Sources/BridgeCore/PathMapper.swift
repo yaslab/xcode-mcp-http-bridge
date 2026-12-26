@@ -42,23 +42,18 @@ public struct PathMapping: Codable, Sendable, Equatable {
 /// ようなパスは `/Users/me/foo` のマッピングで途中まで変換される。
 public struct PathMapper: Sendable {
     private let mappings: [PathMapping]
-    private let textMappingDisabledTools: [String]
+    private let textMappingDisabledTools: [ToolNamePattern]
 
     public init(mappings: [PathMapping], disableResultTextPathMappingTools: [String] = []) {
         self.mappings = mappings.sorted { $0.from.count > $1.from.count }
-        self.textMappingDisabledTools = disableResultTextPathMappingTools
+        self.textMappingDisabledTools = [ToolNamePattern](disableResultTextPathMappingTools)
     }
 
     public var isEmpty: Bool { mappings.isEmpty }
 
     private func isTextMappingDisabled(toolName: String?) -> Bool {
         guard let toolName else { return false }
-        return textMappingDisabledTools.contains { pattern in
-            if pattern.hasSuffix("*") {
-                return toolName.hasPrefix(String(pattern.dropLast()))
-            }
-            return toolName == pattern
-        }
+        return textMappingDisabledTools.matches(toolName)
     }
 
     /// コンテナ側 → Mac側（ツール引数用）。全体一致と file:// URI のみ。

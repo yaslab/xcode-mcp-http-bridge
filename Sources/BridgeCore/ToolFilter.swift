@@ -6,29 +6,33 @@ import Foundation
 ///   ツールだけ許可する（空配列は全拒否）。
 /// - `deniedTools` のパターンに一致するツールは、許可リストにあっても拒否する
 ///   （denied が優先）。
-/// - パターンは完全一致と、末尾 `*` の前方一致（例 `Xcode*`）をサポートする。
-///   `*` のみは全ツールに一致する。
+/// - パターンは `ToolNamePattern`（完全一致または末尾 `*` の前方一致）。
 public struct ToolFilter: Sendable, Equatable {
-    public var allowedTools: [String]?
-    public var deniedTools: [String]
+    private var allowedPatterns: [ToolNamePattern]?
+    private var deniedPatterns: [ToolNamePattern]
+
+    /// 許可パターン。nil なら全許可、空配列は全拒否。
+    public var allowedTools: [String]? {
+        get { allowedPatterns?.rawValues }
+        set { allowedPatterns = newValue.map { [ToolNamePattern]($0) } }
+    }
+
+    /// 拒否パターン。`allowedTools` より優先する。
+    public var deniedTools: [String] {
+        get { deniedPatterns.rawValues }
+        set { deniedPatterns = [ToolNamePattern](newValue) }
+    }
 
     public init(allowedTools: [String]? = nil, deniedTools: [String] = []) {
-        self.allowedTools = allowedTools
-        self.deniedTools = deniedTools
+        self.allowedPatterns = allowedTools.map { [ToolNamePattern]($0) }
+        self.deniedPatterns = [ToolNamePattern](deniedTools)
     }
 
     public func isAllowed(_ toolName: String) -> Bool {
-        if deniedTools.contains(where: { Self.matches(pattern: $0, toolName: toolName) }) {
+        if deniedPatterns.matches(toolName) {
             return false
         }
-        guard let allowedTools else { return true }
-        return allowedTools.contains { Self.matches(pattern: $0, toolName: toolName) }
-    }
-
-    static func matches(pattern: String, toolName: String) -> Bool {
-        if pattern.hasSuffix("*") {
-            return toolName.hasPrefix(pattern.dropLast())
-        }
-        return pattern == toolName
+        guard let allowedPatterns else { return true }
+        return allowedPatterns.matches(toolName)
     }
 }

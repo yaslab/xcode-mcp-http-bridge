@@ -48,6 +48,22 @@ struct ToolFilterTests {
         #expect(!filter.isAllowed("die"))
     }
 
+    @Test func mutatingPatternsRebuildsMatching() {
+        var filter = ToolFilter()
+        #expect(filter.allowedTools == nil)
+        #expect(filter.isAllowed("BuildProject"))
+        // 空配列は全拒否、nil に戻すと全許可（意味の区別を維持する）。
+        filter.allowedTools = []
+        #expect(!filter.isAllowed("BuildProject"))
+        filter.allowedTools = ["Build*"]
+        #expect(filter.isAllowed("BuildProject"))
+        filter.deniedTools = ["BuildProject"]
+        #expect(!filter.isAllowed("BuildProject"))
+        filter.allowedTools = nil
+        #expect(filter.isAllowed("RunAllTests"))
+        #expect(!filter.isAllowed("BuildProject"))
+    }
+
     @Test func configDecodingAndValidation() throws {
         let json = #"{"allowedTools":["Xcode*"],"deniedTools":["XcodeListWindows"]}"#
         let config = try JSONDecoder().decode(BridgeConfig.self, from: Data(json.utf8))
