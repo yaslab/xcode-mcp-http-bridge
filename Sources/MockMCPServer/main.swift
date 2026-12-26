@@ -2,9 +2,9 @@ import Foundation
 import MCP
 
 #if canImport(Glibc)
-  import Glibc
+    import Glibc
 #elseif canImport(Darwin)
-  import Darwin
+    import Darwin
 #endif
 
 // テスト用モックstdio MCPサーバー。
@@ -12,112 +12,112 @@ import MCP
 // - add_dynamic_tool: 新しいツールを登録し list_changed を発生させる
 
 let server = Server(
-  name: "mock-mcp-server", version: "0.1.0",
-  instructions: "Mock instructions for bridge tests.")
+    name: "mock-mcp-server", version: "0.1.0",
+    instructions: "Mock instructions for bridge tests.")
 
 await server.addTool(
-  Tool(
-    name: "echo_path",
-    description: "Returns the given path",
-    inputSchema: [
-      "type": "object",
-      "properties": ["path": ["type": "string", "description": "Path to echo"]],
-      "required": ["path"],
-    ],
-    outputSchema: [
-      "type": "object",
-      "properties": ["path": ["type": "string"]],
-    ]
-  )
-) { arguments, _ in
-  let path = arguments["path"]?.stringValue ?? ""
-  return CallTool.Result(
-    content: [.text("path is \(path)")],
-    structuredContent: .object(["path": .string(path)])
-  )
-}
-
-await server.addTool(
-  Tool(
-    name: "add_dynamic_tool",
-    description: "Registers a new tool at runtime",
-    inputSchema: ["type": "object", "properties": [:]]
-  )
-) { _, _ in
-  await server.addTool(
     Tool(
-      name: "dynamic_tool",
-      description: "Added at runtime",
-      inputSchema: ["type": "object", "properties": [:]]
+        name: "echo_path",
+        description: "Returns the given path",
+        inputSchema: [
+            "type": "object",
+            "properties": ["path": ["type": "string", "description": "Path to echo"]],
+            "required": ["path"],
+        ],
+        outputSchema: [
+            "type": "object",
+            "properties": ["path": ["type": "string"]],
+        ]
     )
-  ) { _, _ in
-    .text("dynamic")
-  }
-  return .text("added")
-}
-
-await server.addTool(
-  Tool(
-    name: "die",
-    description: "Exits the mock server process",
-    inputSchema: ["type": "object", "properties": [:]]
-  )
-) { _, _ in
-  // 上流が突然落ちた場合のブリッジの挙動をテストするため、即座に終了する。
-  exit(0)
-}
-
-await server.addTool(
-  Tool(
-    name: "close_stderr",
-    description: "Closes stderr but keeps running",
-    inputSchema: ["type": "object", "properties": [:]]
-  )
-) { _, _ in
-  // stderr の EOF をプロセス終了と誤認しないことのテスト用。
-  close(STDERR_FILENO)
-  return .text("stderr closed")
-}
-
-await server.addTool(
-  Tool(
-    name: "progress_tool",
-    description: "Reports progress then returns",
-    inputSchema: ["type": "object", "properties": [:]]
-  )
-) { _, context in
-  try await context.reportProgress(0.5, total: 1.0, message: "halfway /mock/path")
-  try await context.reportProgress(1.0, total: 1.0, message: "done")
-  return .text("progress done")
-}
-
-await server.addTool(
-  Tool(
-    name: "slow_tool",
-    description: "Sleeps for the given seconds",
-    inputSchema: [
-      "type": "object",
-      "properties": ["seconds": ["type": "number"]],
-    ]
-  )
 ) { arguments, _ in
-  let seconds =
-    arguments["seconds"]?.doubleValue
-    ?? arguments["seconds"]?.intValue.map(Double.init) ?? 1
-  try await Task.sleep(for: .seconds(seconds))
-  return .text("slow done")
+    let path = arguments["path"]?.stringValue ?? ""
+    return CallTool.Result(
+        content: [.text("path is \(path)")],
+        structuredContent: .object(["path": .string(path)])
+    )
+}
+
+await server.addTool(
+    Tool(
+        name: "add_dynamic_tool",
+        description: "Registers a new tool at runtime",
+        inputSchema: ["type": "object", "properties": [:]]
+    )
+) { _, _ in
+    await server.addTool(
+        Tool(
+            name: "dynamic_tool",
+            description: "Added at runtime",
+            inputSchema: ["type": "object", "properties": [:]]
+        )
+    ) { _, _ in
+        .text("dynamic")
+    }
+    return .text("added")
+}
+
+await server.addTool(
+    Tool(
+        name: "die",
+        description: "Exits the mock server process",
+        inputSchema: ["type": "object", "properties": [:]]
+    )
+) { _, _ in
+    // 上流が突然落ちた場合のブリッジの挙動をテストするため、即座に終了する。
+    exit(0)
+}
+
+await server.addTool(
+    Tool(
+        name: "close_stderr",
+        description: "Closes stderr but keeps running",
+        inputSchema: ["type": "object", "properties": [:]]
+    )
+) { _, _ in
+    // stderr の EOF をプロセス終了と誤認しないことのテスト用。
+    close(STDERR_FILENO)
+    return .text("stderr closed")
+}
+
+await server.addTool(
+    Tool(
+        name: "progress_tool",
+        description: "Reports progress then returns",
+        inputSchema: ["type": "object", "properties": [:]]
+    )
+) { _, context in
+    try await context.reportProgress(0.5, total: 1.0, message: "halfway /mock/path")
+    try await context.reportProgress(1.0, total: 1.0, message: "done")
+    return .text("progress done")
+}
+
+await server.addTool(
+    Tool(
+        name: "slow_tool",
+        description: "Sleeps for the given seconds",
+        inputSchema: [
+            "type": "object",
+            "properties": ["seconds": ["type": "number"]],
+        ]
+    )
+) { arguments, _ in
+    let seconds =
+        arguments["seconds"]?.doubleValue
+        ?? arguments["seconds"]?.intValue.map(Double.init) ?? 1
+    try await Task.sleep(for: .seconds(seconds))
+    return .text("slow done")
 }
 
 if ProcessInfo.processInfo.environment["MOCK_FAIL_LIST_TOOLS"] == "1" {
-  await server.setHandler(for: ListTools.self) { _, _ in
-    throw MCPError.internalError("list failed")
-  }
+    await server.setHandler(for: ListTools.self) { _, _ in
+        throw MCPError.internalError("list failed")
+    }
 }
 
 try await server.start(transport: StdioTransport())
 do {
-  try await server.waitUntilFinished()
+    try await server.waitUntilFinished()
 } catch {
-  FileHandle.standardError.write(Data("mock-mcp-server: \(error)\n".utf8))
-  exit(1)
+    FileHandle.standardError.write(Data("mock-mcp-server: \(error)\n".utf8))
+    exit(1)
 }

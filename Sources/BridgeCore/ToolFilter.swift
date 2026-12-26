@@ -9,26 +9,26 @@ import Foundation
 /// - パターンは完全一致と、末尾 `*` の前方一致（例 `Xcode*`）をサポートする。
 ///   `*` のみは全ツールに一致する。
 public struct ToolFilter: Sendable, Equatable {
-  public var allowedTools: [String]?
-  public var deniedTools: [String]
+    public var allowedTools: [String]?
+    public var deniedTools: [String]
 
-  public init(allowedTools: [String]? = nil, deniedTools: [String] = []) {
-    self.allowedTools = allowedTools
-    self.deniedTools = deniedTools
-  }
-
-  public func isAllowed(_ toolName: String) -> Bool {
-    if deniedTools.contains(where: { Self.matches(pattern: $0, toolName: toolName) }) {
-      return false
+    public init(allowedTools: [String]? = nil, deniedTools: [String] = []) {
+        self.allowedTools = allowedTools
+        self.deniedTools = deniedTools
     }
-    guard let allowedTools else { return true }
-    return allowedTools.contains { Self.matches(pattern: $0, toolName: toolName) }
-  }
 
-  static func matches(pattern: String, toolName: String) -> Bool {
-    if pattern.hasSuffix("*") {
-      return toolName.hasPrefix(pattern.dropLast())
+    public func isAllowed(_ toolName: String) -> Bool {
+        if deniedTools.contains(where: { Self.matches(pattern: $0, toolName: toolName) }) {
+            return false
+        }
+        guard let allowedTools else { return true }
+        return allowedTools.contains { Self.matches(pattern: $0, toolName: toolName) }
     }
-    return pattern == toolName
-  }
+
+    static func matches(pattern: String, toolName: String) -> Bool {
+        if pattern.hasSuffix("*") {
+            return toolName.hasPrefix(pattern.dropLast())
+        }
+        return pattern == toolName
+    }
 }
