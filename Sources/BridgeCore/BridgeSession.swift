@@ -68,7 +68,7 @@ public actor BridgeSession {
         // 上流の instructions を下流へ中継する。capabilities はツール0件でも
         // tools を宣言できるよう明示する（後から list_changed で増えても使える）。
         let server = Server(
-            name: "xcode-mcp-http-bridge", version: "0.1.0",
+            name: "xcode-mcp-http-bridge", version: BridgeVersion.current,
             instructions: upstream.instructions,
             capabilities: Server.Capabilities(tools: .init(listChanged: true)))
         let transport = StatefulHTTPServerTransport(
@@ -215,28 +215,29 @@ public actor BridgeSession {
                     await self?.registerProgressContext(token, context: context)
                 }
                 counter.increment()
+                // 成功・キャンセル・エラー共通の終了処理。順序は従来どおり
+                // カウンタ減算 → 進捗引き当て解除 → 完了通知。
+                func finish() async {
+                    counter.decrement()
+                    if let upstreamToken { await self?.unregisterProgressContext(upstreamToken) }
+                    await self?.toolFinished()
+                }
                 do {
                     let result = try await upstream.client.callTool(
                         name: toolName, arguments: mappedArguments,
                         meta: upstreamToken.map { Metadata(progressToken: $0) })
-                    counter.decrement()
-                    if let upstreamToken { await self?.unregisterProgressContext(upstreamToken) }
-                    await self?.toolFinished()
+                    await finish()
                     await audit.log(
                         event: "tool_result",
                         fields: auditFields.merging(["isError": String(result.isError), "durationMs": String(Int(Date().timeIntervalSince(started) * 1000))]) { $1 }
                     )
                     return mapper.mapResultToContainer(result, toolName: toolName)
                 } catch is CancellationError {
-                    counter.decrement()
-                    if let upstreamToken { await self?.unregisterProgressContext(upstreamToken) }
-                    await self?.toolFinished()
+                    await finish()
                     await audit.log(event: "tool_cancelled", fields: auditFields.merging(["durationMs": String(Int(Date().timeIntervalSince(started) * 1000))]) { $1 })
                     throw CancellationError()
                 } catch {
-                    counter.decrement()
-                    if let upstreamToken { await self?.unregisterProgressContext(upstreamToken) }
-                    await self?.toolFinished()
+                    await finish()
                     await audit.log(
                         event: "tool_error",
                         fields: auditFields.merging(["error": String(describing: error), "durationMs": String(Int(Date().timeIntervalSince(started) * 1000))]) { $1 }

@@ -27,6 +27,8 @@ public actor BridgeRouter {
     private let audit: AuditLog
     /// セッション初期化（上流接続＋初回ツール同期）全体の上限時間。
     private let initializationTimeout: Duration
+    /// 現在時刻の取得。アイドル判定のテストで時間を進められるよう注入可能にする。
+    private let now: @Sendable () -> Date
     private let originValidator: BridgeOriginValidator
     private var sessions: [String: ActiveSession] = [:]
     /// initialize 処理中（上流起動中）の数。上限判定に含める。
@@ -37,10 +39,11 @@ public actor BridgeRouter {
     /// shutdown 開始後は新規 initialize を受け付けない。
     private var shuttingDown = false
 
-    public init(config: BridgeConfig, audit: AuditLog, initializationTimeout: Duration = .seconds(60)) {
+    public init(config: BridgeConfig, audit: AuditLog, initializationTimeout: Duration = .seconds(60), now: @escaping @Sendable () -> Date = { Date() }) {
         self.config = config
         self.audit = audit
         self.initializationTimeout = initializationTimeout
+        self.now = now
         self.originValidator = BridgeOriginValidator(
             port: config.port, extraAllowedHosts: [config.listenHost])
     }
@@ -96,10 +99,10 @@ public actor BridgeRouter {
                 current.notificationStreams += 1
                 // Last-Event-ID 付き再接続は結果を受け取りに来ているので延命する。
                 if request.headers.keys.contains(where: { $0.lowercased() == "last-event-id" }) {
-                    current.lastUsed = Date()
+                    current.lastUsed = now()
                 }
             } else {
-                current.lastUsed = Date()
+                current.lastUsed = now()
                 current.activeRequests += 1
             }
             sessions[sessionID] = current
@@ -180,7 +183,7 @@ public actor BridgeRouter {
             return .error(statusCode: 503, .internalError("Bridge is shutting down"))
         }
         sessions[id] = ActiveSession(
-            id: id, session: session, lastUsed: Date(), activeRequests: 1,
+            id: id, session: session, lastUsed: now(), activeRequests: 1,
             notificationStreams: 0)
         session.setSessionID(id)
         await audit.log(
@@ -247,7 +250,7 @@ public actor BridgeRouter {
     /// ツール完了時に lastUsed を更新する。
     private func touch(sessionID: String) {
         guard var current = sessions[sessionID] else { return }
-        current.lastUsed = Date()
+        current.lastUsed = now()
         sessions[sessionID] = current
     }
 
@@ -257,7 +260,7 @@ public actor BridgeRouter {
             current.notificationStreams = max(0, current.notificationStreams - 1)
         } else {
             current.activeRequests = max(0, current.activeRequests - 1)
-            current.lastUsed = Date()
+            current.lastUsed = now()
         }
         sessions[sessionID] = current
     }
@@ -284,13 +287,13 @@ public actor BridgeRouter {
 
     func reapIdle() async {
         await dropDeadSessionsIfNeeded()
-        let now = Date()
+        let currentTime = now()
         // 通知待ちSSE接続だけでは延命しない。判定と削除は await なしで行う。
         var closing: [ActiveSession] = []
         for (id, current) in sessions
         where current.activeRequests == 0
             && !current.session.hasRunningToolCalls
-            && now.timeIntervalSince(current.lastUsed) > TimeInterval(config.idleTimeoutSeconds)
+            && currentTime.timeIntervalSince(current.lastUsed) > TimeInterval(config.idleTimeoutSeconds)
         {
             closing.append(current)
             sessions.removeValue(forKey: id)

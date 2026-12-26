@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import Synchronization
 import Testing
 
 @testable import BridgeCore
@@ -35,7 +36,7 @@ struct BridgeIntegrationTests {
         allowedTools: [String]? = nil, deniedTools: [String] = [], maxSessions: Int = 4,
         idleTimeoutSeconds: Int = 600, upstreamEnvironment: [String: String] = [:],
         upstreamCommand: [String]? = nil, initializationTimeout: Duration = .seconds(60),
-        auditLogPath: String? = nil
+        auditLogPath: String? = nil, now: @escaping @Sendable () -> Date = { Date() }
     ) throws -> BridgeRouter {
         let config = BridgeConfig(
             port: 18765,
@@ -47,7 +48,7 @@ struct BridgeIntegrationTests {
             allowedTools: allowedTools,
             deniedTools: deniedTools
         )
-        return BridgeRouter(config: config, audit: AuditLog(path: auditLogPath), initializationTimeout: initializationTimeout)
+        return BridgeRouter(config: config, audit: AuditLog(path: auditLogPath), initializationTimeout: initializationTimeout, now: now)
     }
 
     private func post(_ router: BridgeRouter, body: String, sessionID: String? = nil, origin: String? = nil) async -> MCP.HTTPResponse {
@@ -333,6 +334,27 @@ struct BridgeIntegrationTests {
         let reopened = try await openSession(router)
         #expect(reopened != sessionID)
         _ = stream
+    }
+
+    @Test func idleTimeoutWithManualClock() async throws {
+        // 実時間を待たず、注入した時計を進めてアイドル回収を確認する。
+        let clock = ManualClock()
+        let router = try makeRouter(maxSessions: 1, idleTimeoutSeconds: 600, now: { clock.now() })
+        await router.start()
+        defer { Task { await router.shutdown() } }
+        let sessionID = try await openSession(router)
+        // initialize 応答ストリーム終了時の lastUsed 更新が済むまで待つ。
+        try await Task.sleep(for: .milliseconds(300))
+        clock.advance(seconds: 599)
+        await router.reapIdle()
+        var count = await router.activeSessionCount
+        #expect(count == 1)
+        clock.advance(seconds: 2)
+        await router.reapIdle()
+        count = await router.activeSessionCount
+        #expect(count == 0)
+        let reopened = try await openSession(router)
+        #expect(reopened != sessionID)
     }
 
     @Test func upstreamDeathWithNotificationStreamFreesSession() async throws {
@@ -667,4 +689,12 @@ struct BridgeIntegrationTests {
         #expect(body.contains("/workspaces/foo/App.xcodeproj"), "\(body)")
         reading.cancel()
     }
+}
+
+/// テスト用の手動時計。
+private final class ManualClock: Sendable {
+    private let current = Mutex(Date())
+
+    func now() -> Date { current.withLock { $0 } }
+    func advance(seconds: TimeInterval) { current.withLock { $0 = $0.addingTimeInterval(seconds) } }
 }
