@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import Subprocess
+import Synchronization
 
 #if canImport(System)
   import System
@@ -13,17 +14,28 @@ import Subprocess
 /// swift-subprocess で子プロセスを起動し、パイプのファイルディスクリプタを
 /// `StdioTransport` に渡してSDKの `Client` で接続する。
 /// stderrはstdoutパイプに混ぜず、読み捨てつつ監査ログへ流す（詰まると子が止まるため）。
-public final class UpstreamConnection: @unchecked Sendable {
+public final class UpstreamConnection: Sendable {
   public let client: Client
-  /// 上流が initialize で返した instructions（下流へ中継する）。
-  public private(set) var instructions: String?
   private let runTask: Task<Void, Never>
   private let toUpstreamWrite: FileDescriptor
   private let fromUpstreamRead: FileDescriptor
   private let stderrRead: FileDescriptor
-  private let lock = NSLock()
-  private var closed = false
-  private var running = true
+  private let state = Mutex(State())
+
+  private struct State {
+    var closed = false
+    var running = true
+    var instructions: String?
+  }
+
+  /// 上流が initialize で返した instructions（下流へ中継する）。
+  public var instructions: String? {
+    state.withLock { $0.instructions }
+  }
+
+  private func setInstructions(_ instructions: String?) {
+    state.withLock { $0.instructions = instructions }
+  }
 
   private init(
     client: Client,
@@ -124,7 +136,7 @@ public final class UpstreamConnection: @unchecked Sendable {
       try await withThrowingTaskGroup(of: Void.self) { group in
         group.addTask {
           let info = try await client.connect(transport: transport)
-          connection.instructions = info.instructions
+          connection.setInstructions(info.instructions)
         }
         group.addTask {
           try await Task.sleep(for: .seconds(60))
@@ -172,20 +184,20 @@ public final class UpstreamConnection: @unchecked Sendable {
   }
 
   public var isRunning: Bool {
-    lock.withLock { running }
+    state.withLock { $0.running }
   }
 
   fileprivate func markFinished() {
-    lock.withLock { running = false }
+    state.withLock { $0.running = false }
   }
 
   /// 冪等。disconnect → stdinを閉じる → キャンセルで teardown
   /// （SIGTERM → 5秒猶予 → SIGKILL）を起動し、子プロセスの終了を待つ。
   /// swift-subprocess が wait するためゾンビは残らない。
   public func close() async {
-    let firstClose = lock.withLock {
-      if closed { return false }
-      closed = true
+    let firstClose = state.withLock {
+      if $0.closed { return false }
+      $0.closed = true
       return true
     }
     guard firstClose else { return }
@@ -202,15 +214,18 @@ public final class UpstreamConnection: @unchecked Sendable {
 /// runTask 完了を接続へ伝えるための弱参照ホルダ。
 /// run が接続オブジェクトの設定前に完了しても取りこぼさないよう、
 /// 終了状態自体を保持し、接続時に伝える。
-private final class RunState: @unchecked Sendable {
-  private let lock = NSLock()
-  private weak var connection: UpstreamConnection?
-  private var finished = false
+private final class RunState: Sendable {
+  private struct State {
+    weak var connection: UpstreamConnection?
+    var finished = false
+  }
+
+  private let state = Mutex(State())
 
   func attach(_ connection: UpstreamConnection) {
-    let alreadyFinished = lock.withLock {
-      self.connection = connection
-      return finished
+    let alreadyFinished = state.withLock {
+      $0.connection = connection
+      return $0.finished
     }
     if alreadyFinished {
       connection.markFinished()
@@ -218,9 +233,9 @@ private final class RunState: @unchecked Sendable {
   }
 
   func markFinished() {
-    let connection = lock.withLock {
-      finished = true
-      return self.connection
+    let connection = state.withLock {
+      $0.finished = true
+      return $0.connection
     }
     connection?.markFinished()
   }
@@ -237,13 +252,12 @@ public enum UpstreamError: Error, CustomStringConvertible {
   }
 }
 
-/// stderr の行バッファ。readabilityHandler は任意のキューから呼ばれるためロックで守る。
-private final class StderrBuffer: @unchecked Sendable {
-  private let lock = NSLock()
-  private var data = Data()
+/// stderr の行バッファ。readabilityHandler は任意のキューから呼ばれるため Mutex で守る。
+private final class StderrBuffer: Sendable {
+  private let data = Mutex(Data())
 
   func append(_ chunk: Data) -> [String] {
-    lock.withLock {
+    data.withLock { data in
       data.append(chunk)
       var lines: [String] = []
       while let index = data.firstIndex(of: 0x0A) {
@@ -258,7 +272,7 @@ private final class StderrBuffer: @unchecked Sendable {
   }
 
   func flush() -> String? {
-    lock.withLock {
+    data.withLock { data in
       guard !data.isEmpty else { return nil }
       defer { data.removeAll() }
       return String(decoding: data, as: UTF8.self)

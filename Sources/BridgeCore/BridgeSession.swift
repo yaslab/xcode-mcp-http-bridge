@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import Synchronization
 
 /// HTTPセッション1つ分。HTTP側 `Server` と上流 `Client` を結び、ツールを中継する。
 public actor BridgeSession {
@@ -17,7 +18,7 @@ public actor BridgeSession {
   private var closed = false
   /// 進捗通知の引き当て。上流用トークン → 下流の HandlerContext。
   private var progressContexts: [ProgressToken: Server.HandlerContext] = [:]
-  /// 実行中ツール数。ルーターの回収判定を await なしで行うためロックで守る。
+  /// 実行中ツール数。ルーターの回収判定を await なしで行うためMutexで守る。
   private let runningToolCounter = RunningToolCounter()
   /// 監査ログ用のセッションID（initialize 後にルーターが設定する）。
   private let sessionIDBox = SessionIDBox()
@@ -34,7 +35,7 @@ public actor BridgeSession {
     onToolFinished = callback
   }
 
-  /// 上流の生存状態。`upstream` は不変で内部はロックで守られるため、
+  /// 上流の生存状態。`upstream` は不変で内部はMutexで守られるため、
   /// actorを経由せず同期的に読める（ルーターの削除判定をawaitなしで行うため）。
   public nonisolated var isUpstreamRunning: Bool { upstream.isRunning }
 
@@ -341,21 +342,19 @@ public actor BridgeSession {
   }
 }
 
-/// 実行中ツール数のカウンタ。ルーターが同期的に読むためロックで守る。
-final class RunningToolCounter: @unchecked Sendable {
-  private let lock = NSLock()
-  private var value = 0
+/// 実行中ツール数のカウンタ。ルーターが同期的に読むためMutexで守る。
+final class RunningToolCounter: Sendable {
+  private let value = Mutex(0)
 
-  var count: Int { lock.withLock { value } }
-  func increment() { lock.withLock { value += 1 } }
-  func decrement() { lock.withLock { value = max(0, value - 1) } }
+  var count: Int { value.withLock { $0 } }
+  func increment() { value.withLock { $0 += 1 } }
+  func decrement() { value.withLock { $0 = max(0, $0 - 1) } }
 }
 
 /// セッションIDの受け渡し用ホルダ（監査ログ用）。
-final class SessionIDBox: @unchecked Sendable {
-  private let lock = NSLock()
-  private var value: String?
+final class SessionIDBox: Sendable {
+  private let value = Mutex<String?>(nil)
 
-  func set(_ id: String) { lock.withLock { value = id } }
-  func get() -> String? { lock.withLock { value } }
+  func set(_ id: String) { value.withLock { $0 = id } }
+  func get() -> String? { value.withLock { $0 } }
 }

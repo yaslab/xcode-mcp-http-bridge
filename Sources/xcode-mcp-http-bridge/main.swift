@@ -5,6 +5,7 @@ import HTTPTypes
 import Hummingbird
 import MCP
 import ServiceLifecycle
+import Synchronization
 
 // xcode-mcp-http-bridge
 //
@@ -167,10 +168,9 @@ struct BridgeService<App: ApplicationProtocol>: Service {
 }
 
 /// graceful shutdown で開始した後始末タスクの受け渡し。
-final class ShutdownTaskBox: @unchecked Sendable {
-  private let lock = NSLock()
-  private var task: Task<Void, Never>?
+final class ShutdownTaskBox: Sendable {
+  private let task = Mutex<Task<Void, Never>?>(nil)
 
-  func set(_ task: Task<Void, Never>) { lock.withLock { self.task = task } }
-  func get() -> Task<Void, Never>? { lock.withLock { task } }
+  func set(_ task: Task<Void, Never>) { self.task.withLock { $0 = task } }
+  func get() -> Task<Void, Never>? { task.withLock { $0 } }
 }
