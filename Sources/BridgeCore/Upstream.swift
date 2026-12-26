@@ -80,7 +80,7 @@ public final class UpstreamConnection: Sendable {
         )
 
         // mcpbridge相手に server/discover プローブを送らないよう handshake 固定にする。
-        let client = Client(name: "xcode-mcp-http-bridge", version: BridgeVersion.current, configuration: Client.Configuration(protocolMode: .handshake))
+        let client = Client(name: BridgeInfo.name, version: BridgeInfo.version, configuration: Client.Configuration(protocolMode: .handshake))
         let transport = StdioTransport(input: fromUpstream.readEnd, output: toUpstream.writeEnd)
 
         // run は子プロセスが終わるまで戻らない。body はキャンセルされるまで待ち、
@@ -179,7 +179,7 @@ public final class UpstreamConnection: Sendable {
             forwarder.finish()
             try? fd.close()
         }
-        thread.name = "xcode-mcp-http-bridge.stderr"
+        thread.name = "\(BridgeInfo.name).stderr"
         thread.start()
     }
 

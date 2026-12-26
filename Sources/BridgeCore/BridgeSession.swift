@@ -68,7 +68,7 @@ public actor BridgeSession {
         // 上流の instructions を下流へ中継する。capabilities はツール0件でも
         // tools を宣言できるよう明示する（後から list_changed で増えても使える）。
         let server = Server(
-            name: "xcode-mcp-http-bridge", version: BridgeVersion.current,
+            name: BridgeInfo.name, version: BridgeInfo.version,
             instructions: upstream.instructions,
             capabilities: Server.Capabilities(tools: .init(listChanged: true)))
         let transport = StatefulHTTPServerTransport(

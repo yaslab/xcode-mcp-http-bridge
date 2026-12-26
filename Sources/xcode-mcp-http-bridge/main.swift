@@ -14,7 +14,7 @@ import Synchronization
 
 @main
 struct XcodeMCPHTTPBridge: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "xcode-mcp-http-bridge", abstract: "Xcode MCP（xcrun mcpbridge）をStreamable HTTPで公開するブリッジ。")
+    static let configuration = CommandConfiguration(commandName: BridgeInfo.name, abstract: "Xcode MCP（xcrun mcpbridge）をStreamable HTTPで公開するブリッジ。")
 
     @Option(name: .long, help: "設定ファイル（JSON）のパス。省略時は既定値で起動する。")
     var config: String?
