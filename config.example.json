@@ -1,1 +1,22 @@
-{"idleTimeoutSeconds":600,"listenHost":"127.0.0.1","pathMappings":[{"from":"/workspaces/my-app","to":"/Users/me/Developer/my-app"}],"port":8765,"upstreamCommand":["/usr/bin/xcrun","mcpbridge"],"upstreamEnvironment":{}}
+{
+  "idleTimeoutSeconds": 600,
+  "listenHost": "127.0.0.1",
+  "pathMappings": [
+    {
+      "from": "/workspaces/my-app",
+      "to": "/Users/me/Developer/my-app"
+    }
+  ],
+  "port": 8765,
+  "upstreamCommand": [
+    "/usr/bin/xcrun",
+    "mcpbridge"
+  ],
+  "upstreamEnvironment": {},
+  "allowedTools": [
+    "XcodeList*",
+    "XcodeGet*",
+    "BuildProject"
+  ],
+  "deniedTools": []
+}

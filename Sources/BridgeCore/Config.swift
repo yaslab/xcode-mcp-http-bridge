@@ -17,6 +17,11 @@ public struct BridgeConfig: Codable, Sendable {
   public var auditLogPath: String?
   /// セッションのアイドルタイムアウト（秒）。
   public var idleTimeoutSeconds: Int
+  /// 許可するツールのパターン（完全一致または末尾 `*` の前方一致）。
+  /// nil なら全許可。空配列は全拒否。
+  public var allowedTools: [String]?
+  /// 拒否するツールのパターン。`allowedTools` より優先する。
+  public var deniedTools: [String]
 
   public init(
     listenHost: String = "127.0.0.1",
@@ -25,7 +30,9 @@ public struct BridgeConfig: Codable, Sendable {
     upstreamEnvironment: [String: String] = [:],
     pathMappings: [PathMapping] = [],
     auditLogPath: String? = nil,
-    idleTimeoutSeconds: Int = 600
+    idleTimeoutSeconds: Int = 600,
+    allowedTools: [String]? = nil,
+    deniedTools: [String] = []
   ) {
     self.listenHost = listenHost
     self.port = port
@@ -34,11 +41,18 @@ public struct BridgeConfig: Codable, Sendable {
     self.pathMappings = pathMappings
     self.auditLogPath = auditLogPath
     self.idleTimeoutSeconds = idleTimeoutSeconds
+    self.allowedTools = allowedTools
+    self.deniedTools = deniedTools
+  }
+
+  /// 設定から作るツール許可リスト判定。
+  public var toolFilter: ToolFilter {
+    ToolFilter(allowedTools: allowedTools, deniedTools: deniedTools)
   }
 
   private enum CodingKeys: String, CodingKey {
     case listenHost, port, upstreamCommand, upstreamEnvironment, pathMappings, auditLogPath,
-      idleTimeoutSeconds
+      idleTimeoutSeconds, allowedTools, deniedTools
   }
 
   /// 旧設定キー。`listenHost` が無い場合のみ読む。
@@ -68,6 +82,10 @@ public struct BridgeConfig: Codable, Sendable {
     idleTimeoutSeconds =
       try container.decodeIfPresent(Int.self, forKey: .idleTimeoutSeconds)
       ?? defaults.idleTimeoutSeconds
+    allowedTools = try container.decodeIfPresent([String].self, forKey: .allowedTools)
+    deniedTools =
+      try container.decodeIfPresent([String].self, forKey: .deniedTools)
+      ?? defaults.deniedTools
   }
 
   public static func load(from url: URL) throws -> BridgeConfig {
@@ -98,6 +116,11 @@ public struct BridgeConfig: Codable, Sendable {
     guard idleTimeoutSeconds > 0 else {
       throw ConfigError.invalidIdleTimeout(idleTimeoutSeconds)
     }
+    for pattern in (allowedTools ?? []) + deniedTools {
+      guard !pattern.trimmingCharacters(in: .whitespaces).isEmpty else {
+        throw ConfigError.emptyToolPattern
+      }
+    }
     var seenFrom: Set<String> = []
     var seenTo: Set<String> = []
     for mapping in pathMappings {
@@ -122,6 +145,7 @@ public enum ConfigError: Error, CustomStringConvertible {
   case invalidIdleTimeout(Int)
   case pathMappingNotAbsolute(String, String)
   case duplicatePathMapping(String)
+  case emptyToolPattern
 
   public var description: String {
     switch self {
@@ -139,6 +163,8 @@ public enum ConfigError: Error, CustomStringConvertible {
       return "pathMappings は絶対パスで指定してください: \(from) -> \(to)"
     case .duplicatePathMapping(let path):
       return "pathMappings に重複があります: \(path)"
+    case .emptyToolPattern:
+      return "allowedTools / deniedTools に空のパターンがあります"
     }
   }
 }

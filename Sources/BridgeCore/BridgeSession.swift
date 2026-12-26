@@ -7,6 +7,7 @@ public actor BridgeSession {
   public let transport: StatefulHTTPServerTransport
   private let upstream: UpstreamConnection
   private let mapper: PathMapper
+  private let toolFilter: ToolFilter
   private let audit: AuditLog
   private var registrations: [String: Server.ToolRegistration] = [:]
   private var registeredTools: [String: Tool] = [:]
@@ -21,12 +22,14 @@ public actor BridgeSession {
     transport: StatefulHTTPServerTransport,
     upstream: UpstreamConnection,
     mapper: PathMapper,
+    toolFilter: ToolFilter,
     audit: AuditLog
   ) {
     self.server = server
     self.transport = transport
     self.upstream = upstream
     self.mapper = mapper
+    self.toolFilter = toolFilter
     self.audit = audit
   }
 
@@ -45,7 +48,8 @@ public actor BridgeSession {
       ]
     )
     let session = BridgeSession(
-      server: server, transport: transport, upstream: upstream, mapper: mapper, audit: audit
+      server: server, transport: transport, upstream: upstream, mapper: mapper,
+      toolFilter: config.toolFilter, audit: audit
     )
     do {
       try await session.syncTools()
@@ -84,6 +88,10 @@ public actor BridgeSession {
       cursor = page.nextCursor
     } while cursor != nil
 
+    // 許可されていないツールは登録しない（tools/list に出さない）。
+    // list_changed での再同期でも同じ判定を適用する。
+    let upstreamCount = tools.count
+    tools = tools.filter { toolFilter.isAllowed($0.name) }
     let currentNames = Set(tools.map(\.name))
     for (name, registration) in registrations where !currentNames.contains(name) {
       await registration.remove()
@@ -143,7 +151,13 @@ public actor BridgeSession {
         }
       }
     }
-    await audit.log(event: "tools_synced", fields: ["count": String(tools.count)])
+    await audit.log(
+      event: "tools_synced",
+      fields: [
+        "count": String(tools.count),
+        "filteredOut": String(upstreamCount - tools.count),
+      ]
+    )
   }
 
   private func observeToolListChanges() async {
@@ -160,7 +174,41 @@ public actor BridgeSession {
   }
 
   public func handle(_ request: MCP.HTTPRequest) async -> MCP.HTTPResponse {
-    await transport.handleRequest(request)
+    // 許可されていないツールへの call は、登録されていないためSDK側でも
+    // エラーになるが、監査ログに残すためここで明示的に弾く。
+    if request.method == "POST", let denied = Self.deniedToolCall(request.body, filter: toolFilter)
+    {
+      await audit.log(event: "tool_denied", fields: ["tool": denied.name])
+      return .error(
+        statusCode: 200,
+        .invalidParams("Tool not allowed: \(denied.name)"),
+        id: denied.id
+      )
+    }
+    return await transport.handleRequest(request)
+  }
+
+  /// tools/call で許可されていないツール名とリクエストIDを取り出す。
+  private static func deniedToolCall(
+    _ body: Data?, filter: ToolFilter
+  ) -> (name: String, id: MCP.ID?)? {
+    guard let body,
+      let message = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+      message["method"] as? String == "tools/call",
+      let params = message["params"] as? [String: Any],
+      let name = params["name"] as? String,
+      !filter.isAllowed(name)
+    else { return nil }
+    let id: MCP.ID?
+    switch message["id"] {
+    case let string as String:
+      id = .string(string)
+    case let number as NSNumber:
+      id = .number(number.intValue)
+    default:
+      id = nil
+    }
+    return (name, id)
   }
 
   public func close() async {

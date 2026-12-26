@@ -50,7 +50,9 @@ swift build -c release
     { "from": "/workspaces/my-app", "to": "/Users/me/Developer/my-app" }
   ],
   "auditLogPath": "/Users/me/Library/Logs/xcode-mcp-http-bridge.log",
-  "idleTimeoutSeconds": 600
+  "idleTimeoutSeconds": 600,
+  "allowedTools": ["XcodeList*", "XcodeGet*", "BuildProject"],
+  "deniedTools": []
 }
 ```
 
@@ -58,6 +60,12 @@ swift build -c release
   `--listen-host` でも上書きできる。旧キー `host` も読める。
 - 認証はない。`listenHost` を広げる場合は、下記「dev containerからの到達」の注意を読むこと。
 - `auditLogPath` を省略すると監査ログは標準エラーへ出る。
+- `allowedTools` / `deniedTools` はツール許可リスト。パターンは完全一致と
+  末尾 `*` の前方一致（例 `Xcode*`）。`allowedTools` を省略すると全許可、
+  空配列は全拒否。`deniedTools` が優先する。許可されていないツールは
+  `tools/list` に出ず、`tools/call` もエラーで弾かれ、監査ログに記録される。
+  認証なしでLANに開く場合は、読み取り系だけ許可する設定を推奨する
+  （例: `"allowedTools": ["XcodeList*", "XcodeGet*"]`）。
 - `MCP_XCODE_PID`（対象Xcodeの指定）と `MCP_XCODE_SESSION_ID`（再接続時の安定セッションID）は、ブリッジの環境変数から上流へそのまま引き継がれる。
 
 ## dev containerからの到達（Podman Desktop）
@@ -82,6 +90,7 @@ Podman Desktop（macOS）のコンテナからは、`host.containers.internal` �
 - **認証はない。** `0.0.0.0` で待ち受けると、LAN内の他端末からも到達でき、
   Xcodeツールを実行できてしまう。信頼できるネットワークでのみ使うこと。
   非ループバックで起動すると、起動ログと監査ログに警告が出る。
+  `allowedTools` で読み取り系だけに絞ると、到達されても被害を限定できる。
 - 初回起動時にmacOSのファイアウォールが受信接続の許可を確認する場合がある。
   許可しないとコンテナから届かない。
 - ブラウザ経由の攻撃対策としてOrigin検証は維持している。`Origin` ヘッダーのある
