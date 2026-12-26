@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import Synchronization
 
 /// 登録済みツールと上流ツール一覧の差分。副作用のない純粋な計算として分離する。
 struct ToolChanges: Equatable {
@@ -52,31 +53,107 @@ enum ToolSyncError: Error, CustomStringConvertible {
     }
 }
 
+/// 登録先へ発行したツール登録のハンドル。解除は発行済み操作として
+/// キャンセルされても完了する前提で、完了まで待つ。
+struct ToolRegistrationHandle: Sendable {
+    let id: UUID
+    private let removeAction: @Sendable () async -> Void
+
+    init(id: UUID = UUID(), remove: @escaping @Sendable () async -> Void) {
+        self.id = id
+        self.removeAction = remove
+    }
+
+    func remove() async {
+        await removeAction()
+    }
+}
+
+/// 同期が開始した世代番号を、失敗時にも呼び出し側へ伝えるための箱。
+/// 再同期ループが「自分の試行の世代」と「集約された新しい世代の中断」を
+/// 区別するために使う。
+private final class GenerationBox: Sendable {
+    private let value = Mutex<Int?>(nil)
+
+    var generation: Int? { value.withLock { $0 } }
+
+    func record(_ generation: Int) {
+        value.withLock { $0 = generation }
+    }
+}
+
 /// 上流の tools/list をHTTP側サーバーのツール登録へ同期する。
 ///
-/// ページネーション、許可フィルタ、差分適用（登録・解除）、同時同期の抑制と
-/// 待機者への結果通知を担う。登録ハンドラーは `ToolInvoker` だけを強参照し、
-/// 上流の変更通知ハンドラーは本オブジェクトを弱参照する（循環参照回避）。
+/// 取得（tools/list）と適用（登録・解除）を分離する。取得は世代ごとに
+/// 並行して進みうるが、適用はFIFOロックで直列化し、差分はロック取得後の
+/// 最新の登録状態に対して計算する。適用開始時と各変更の直前に、世代・
+/// 世代deadline・キャンセル・shutdownを検証するため、タイムアウト後に
+/// 遅れて戻った旧世代の取得結果や、発行済み1件の完了後に続く変更が
+/// 登録を書き換えることはない。発行済みの登録・解除は完了まで待ち、
+/// 結果を登録状態へ記録してSDKの実状態と一致させる。中断した場合は
+/// 再同期を予約し（集約して最大3試行）、最終状態を上流へ収束させる。
+///
+/// 登録ハンドラーは `ToolInvoker` だけを強参照し、上流の変更通知
+/// ハンドラーは本オブジェクトを弱参照する（循環参照回避）。
 actor ToolSynchronizer {
-    private let server: Server
-    private let upstream: UpstreamConnection
-    private let invoker: ToolInvoker
+    /// 上流ツール一覧の取得。残り時間を受け取り、全ページ分を返す。
+    typealias FetchTools = @Sendable (_ timeout: Duration) async throws -> [Tool]
+    /// ツール1件の登録発行。完了した登録のハンドルを返す。
+    typealias AddTool = @Sendable (_ tool: Tool) async -> ToolRegistrationHandle
+
+    private let fetchTools: FetchTools
+    private let addTool: AddTool
+    /// 変更通知の購読先。本番初期化でのみ保持し、テスト用初期化では nil。
+    private let upstream: UpstreamConnection?
     private let toolFilter: ToolFilter
     private let audit: AuditLog
     /// tools/list 同期全体の上限時間。初回は初期化全体の残り時間で短縮される。
     private let toolSyncTimeout: Duration
-    private var registrations: [String: Server.ToolRegistration] = [:]
+    private var registrations: [String: ToolRegistrationHandle] = [:]
     private var registeredTools: [String: Tool] = [:]
     /// 同期の同時実行抑制・再実行・待機者通知と絶対deadlineの管理。
     private let coordinator = ToolSyncCoordinator()
     /// 実行を開始した最新の同期世代。deadline超過で置き換わった
     /// 旧世代の処理が後から登録を書き換えないよう照合する。
     private var latestSyncGeneration = 0
+    private var isShutdown = false
+    /// 適用フェーズに入っている処理の数（ロック待ちを含む）。
+    /// shutdown は取得の完了を待たないが、適用の中断完了は待つ。
+    private var applyingCount = 0
+    private var shutdownWaiters: [CheckedContinuation<Void, Never>] = []
+    /// 適用のFIFOロック。保持者がいる間、後続は到着順に並ぶ。
+    /// キャンセルされても列を離れず、順番が来たら検証で弾かれる。
+    private var applyLockHeld = false
+    private var applyLockWaiters: [CheckedContinuation<Void, Never>] = []
+    /// 中断後の再同期予約。実行中・予約中のタスクへ集約する。
+    private var resyncTask: Task<Void, Never>?
+    private var resyncScheduledGeneration: Int?
+
+    /// テスト用: 現在の登録状態。
+    var registeredToolsSnapshot: [String: Tool] { registeredTools }
 
     init(server: Server, upstream: UpstreamConnection, invoker: ToolInvoker, toolFilter: ToolFilter, audit: AuditLog, toolSyncTimeout: Duration) {
-        self.server = server
+        self.fetchTools = { timeout in
+            try await Self.fetchAllTools(upstream: upstream, timeout: timeout)
+        }
+        self.addTool = { tool in
+            let toolName = tool.name
+            let registration = await server.addTool(tool) { arguments, context in
+                try await invoker.invoke(toolName: toolName, arguments: arguments, context: context)
+            }
+            return ToolRegistrationHandle { await registration.remove() }
+        }
         self.upstream = upstream
-        self.invoker = invoker
+        self.toolFilter = toolFilter
+        self.audit = audit
+        self.toolSyncTimeout = toolSyncTimeout
+    }
+
+    /// テスト用: 取得と登録先を差し替える。
+    init(fetchTools: @escaping FetchTools, addTool: @escaping AddTool, toolFilter: ToolFilter = ToolFilter(), audit: AuditLog, toolSyncTimeout: Duration) {
+        self.fetchTools = fetchTools
+        self.addTool = addTool
+        self.upstream = nil
         self.toolFilter = toolFilter
         self.audit = audit
         self.toolSyncTimeout = toolSyncTimeout
@@ -90,28 +167,47 @@ actor ToolSynchronizer {
     /// 連続しても初期化の制限時間を超えない）。失敗は待機者にも伝える
     /// （初回同期が失敗したのにツール空のセッションが始まるのを防ぐ）。
     func sync(timeout: Duration? = nil) async throws {
-        let timeout = timeout ?? toolSyncTimeout
-        try await coordinator.sync(timeout: timeout) { [self] remaining, generation in
-            try await self.syncOnce(timeout: remaining, generation: generation)
+        let generationBox = GenerationBox()
+        try await syncInternal(timeout: timeout ?? toolSyncTimeout, generationBox: generationBox)
+    }
+
+    private func syncInternal(timeout: Duration, generationBox: GenerationBox) async throws {
+        guard !isShutdown else { throw CancellationError() }
+        try await coordinator.sync(timeout: timeout) { [self] remaining, generation, deadline in
+            generationBox.record(generation)
+            try await self.syncOnce(timeout: remaining, generation: generation, deadline: deadline)
         }
     }
 
     /// 待機者を解放し、以後の同期を拒否する。セッション終了時に呼ぶ。
+    ///
+    /// 取得フェーズの完了は待たない（遅れて戻った取得結果は適用開始時の
+    /// shutdown検証で弾かれる）。適用フェーズに入っている処理は、発行済み
+    /// 1件の記録と中断まで待つため、戻った後に登録が書き換わることはない。
     func shutdown() async {
-        await coordinator.shutdown()
+        if !isShutdown {
+            isShutdown = true
+            resyncTask?.cancel()
+            await coordinator.shutdown()
+        }
+        if applyingCount > 0 {
+            await withCheckedContinuation { continuation in
+                shutdownWaiters.append(continuation)
+            }
+        }
     }
 
     /// tools/list の最大ページ数。cursor が進まない上流で無限に回るのを防ぐ。
     static let maxToolListPages = 100
 
-    private func syncOnce(timeout: Duration, generation: Int) async throws {
-        latestSyncGeneration = max(latestSyncGeneration, generation)
+    /// 上流の tools/list を全ページ取得する。
+    private static func fetchAllTools(upstream: UpstreamConnection, timeout: Duration) async throws -> [Tool] {
         var tools: [Tool] = []
         var cursor: String? = nil
         var seenCursors: Set<String> = []
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
-        for _ in 0..<Self.maxToolListPages {
+        for _ in 0..<maxToolListPages {
             let remaining = clock.now.duration(to: deadline)
             guard remaining > .zero else { throw ToolSyncError.timeout }
             // ページごとに残り時間を上限として渡す。SDKがタイムアウト時に
@@ -133,47 +229,186 @@ actor ToolSynchronizer {
             cursor = nextCursor
         }
         if cursor != nil {
-            throw ToolSyncError.tooManyPages(limit: Self.maxToolListPages)
+            throw ToolSyncError.tooManyPages(limit: maxToolListPages)
         }
+        return tools
+    }
 
-        try checkCurrentGeneration(generation)
-
-        // 許可されていないツールは登録しない（tools/list に出さない）。
-        // list_changed での再同期でも同じ判定を適用する。
-        let changes = ToolChanges.compute(current: registeredTools, upstreamTools: tools, filter: toolFilter)
-        for name in changes.removedNames {
-            if let registration = registrations[name] {
-                await registration.remove()
-                registrations.removeValue(forKey: name)
-            }
-            registeredTools.removeValue(forKey: name)
-            try checkCurrentGeneration(generation)
+    private func syncOnce(timeout: Duration, generation: Int, deadline: ContinuousClock.Instant) async throws {
+        latestSyncGeneration = max(latestSyncGeneration, generation)
+        let tools: [Tool]
+        do {
+            tools = try await fetchTools(timeout)
+        } catch {
+            scheduleResyncIfInterrupted(generation: generation, error: error)
+            throw error
         }
+        try await apply(tools: tools, generation: generation, deadline: deadline)
+    }
 
-        for tool in changes.upsertedTools {
-            let invoker = self.invoker
-            let toolName = tool.name
-            let registration = await server.addTool(tool) { arguments, context in
-                try await invoker.invoke(toolName: toolName, arguments: arguments, context: context)
+    /// 取得済みスナップショットを登録状態へ適用する。
+    ///
+    /// FIFOロックで直列化し、差分はロック取得後の最新状態で計算する。
+    /// 適用開始時・ロック取得後・各変更の直前に世代・deadline・
+    /// キャンセル・shutdownを検証し、中断時はそれ以上変更しない。
+    /// 発行済みの登録・解除は完了まで待ち、結果を記録する。
+    private func apply(tools: [Tool], generation: Int, deadline: ContinuousClock.Instant) async throws {
+        applyingCount += 1
+        defer { finishApply() }
+        let changes: ToolChanges
+        do {
+            try checkValidity(generation: generation, deadline: deadline)
+            await acquireApplyLock()
+            do {
+                try checkValidity(generation: generation, deadline: deadline)
+                // 許可されていないツールは登録しない（tools/list に出さない）。
+                // list_changed での再同期でも同じ判定を適用する。
+                changes = ToolChanges.compute(current: registeredTools, upstreamTools: tools, filter: toolFilter)
+                for name in changes.removedNames {
+                    try checkValidity(generation: generation, deadline: deadline)
+                    // 先に登録状態から外してから解除を発行する。解除の
+                    // 完了前に中断しても、状態とSDKの実状態は一致する。
+                    let registration = registrations.removeValue(forKey: name)
+                    registeredTools.removeValue(forKey: name)
+                    await registration?.remove()
+                }
+                for tool in changes.upsertedTools {
+                    try checkValidity(generation: generation, deadline: deadline)
+                    let registration = await addTool(tool)
+                    // 発行済み登録は完了した事実として必ず記録する。
+                    // 中断判定は次の変更の直前（または最後の検証）で行う。
+                    registrations[tool.name] = registration
+                    registeredTools[tool.name] = tool
+                }
+                try checkValidity(generation: generation, deadline: deadline)
+            } catch {
+                releaseApplyLock()
+                throw error
             }
-            // await の間に新世代へ置き換わっていたら、この登録は
-            // 取り消して新世代の差分計算に委ねる。
-            guard generation == latestSyncGeneration else {
-                await registration.remove()
-                throw CancellationError()
-            }
-            registeredTools[toolName] = tool
-            registrations[toolName] = registration
+            releaseApplyLock()
+        } catch {
+            scheduleResyncIfInterrupted(generation: generation, error: error)
+            throw error
         }
-        try checkCurrentGeneration(generation)
         await audit.log(event: "tools_synced", fields: ["count": String(changes.allowedCount), "filteredOut": String(changes.filteredOutCount)])
     }
 
-    private func checkCurrentGeneration(_ generation: Int) throws {
+    /// 適用を続けてよいか検証する。世代が置き換わった・deadlineを
+    /// 過ぎた・キャンセルされた・shutdownした場合は中断する。
+    private func checkValidity(generation: Int, deadline: ContinuousClock.Instant) throws {
+        guard !isShutdown else { throw CancellationError() }
         guard generation == latestSyncGeneration else { throw CancellationError() }
+        guard !Task.isCancelled else { throw CancellationError() }
+        guard ContinuousClock.now < deadline else { throw ToolSyncError.timeout }
+    }
+
+    private func acquireApplyLock() async {
+        guard applyLockHeld else {
+            applyLockHeld = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            applyLockWaiters.append(continuation)
+        }
+    }
+
+    private func releaseApplyLock() {
+        if applyLockWaiters.isEmpty {
+            applyLockHeld = false
+        } else {
+            // 所有権を先頭の待機者へ渡す（applyLockHeld は true のまま）。
+            applyLockWaiters.removeFirst().resume()
+        }
+    }
+
+    private func finishApply() {
+        applyingCount -= 1
+        if applyingCount == 0, isShutdown {
+            let waiters = shutdownWaiters
+            shutdownWaiters = []
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+    }
+
+    /// 中断（タイムアウト・キャンセル）で適用が途中で止まった場合に
+    /// 再同期を予約する。新しい世代が既に始まっている場合は、その世代が
+    /// 収束させる（中断すればその世代が改めて予約する）ため予約しない。
+    /// shutdown時は予約しない。
+    private func scheduleResyncIfInterrupted(generation: Int, error: any Error) {
+        guard !isShutdown, generation >= latestSyncGeneration else { return }
+        let interrupted: Bool
+        if error is CancellationError {
+            interrupted = true
+        } else if let syncError = error as? ToolSyncError, case .timeout = syncError {
+            interrupted = true
+        } else {
+            interrupted = false
+        }
+        guard interrupted else { return }
+        resyncScheduledGeneration = max(resyncScheduledGeneration ?? generation, generation)
+        guard resyncTask == nil else { return }
+        resyncTask = Task { [weak self] in
+            await self?.runResync()
+        }
+    }
+
+    /// 再同期の最大試行回数。
+    static let maxResyncAttempts = 3
+
+    private func runResync() async {
+        defer {
+            resyncTask = nil
+            resyncScheduledGeneration = nil
+        }
+        var attempts = 0
+        while attempts < Self.maxResyncAttempts {
+            guard !isShutdown, !Task.isCancelled, let scheduled = resyncScheduledGeneration else { return }
+            // 予約後に新しい世代が始まっていたら、その世代に委ねる。
+            guard latestSyncGeneration <= scheduled else { return }
+            attempts += 1
+            let generationBox = GenerationBox()
+            do {
+                try await syncInternal(timeout: toolSyncTimeout, generationBox: generationBox)
+                // 試行中に新しい世代の中断が集約されていたら、その分を
+                // 改めて試行する。
+                if let attemptGeneration = generationBox.generation,
+                    let scheduledNow = resyncScheduledGeneration,
+                    scheduledNow > attemptGeneration, !isShutdown
+                {
+                    attempts = 0
+                    continue
+                }
+                return
+            } catch {
+                guard !isShutdown, !Task.isCancelled else { return }
+                if let attemptGeneration = generationBox.generation,
+                    let scheduledNow = resyncScheduledGeneration,
+                    scheduledNow > attemptGeneration
+                {
+                    attempts = 0
+                    continue
+                }
+                if attempts >= Self.maxResyncAttempts {
+                    // 監査の完了を待つ間に新しい中断が集約されても取りこぼさないよう、
+                    // 記録は別タスクへ渡してすぐ戻る。
+                    let audit = self.audit
+                    let message = String(describing: error)
+                    let attemptCount = attempts
+                    Task {
+                        await audit.log(
+                            event: "tools_resync_failed",
+                            fields: ["error": message, "attempts": String(attemptCount)])
+                    }
+                    return
+                }
+            }
+        }
     }
 
     func observeToolListChanges() async {
+        guard let upstream else { return }
         await upstream.client.addNotificationHandler(for: ToolListChangedNotification.self) {
             [weak self] _ in
             guard let self else { return }

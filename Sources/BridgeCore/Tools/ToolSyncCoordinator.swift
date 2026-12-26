@@ -10,10 +10,11 @@ import Foundation
 /// 必ず一度だけ resume される。世代自体もdeadlineで打ち切られるため、
 /// 処理がキャンセルに応じなくても次の同期を開始できる。
 actor ToolSyncCoordinator {
-    /// 同期処理本体。残り時間と世代番号を受け取る。
-    /// 世代番号は、deadline超過で置き換わった旧世代の処理が
-    /// 後から結果を適用しないための照合に使う。
-    typealias Operation = @Sendable (_ remaining: Duration, _ generation: Int) async throws -> Void
+    /// 同期処理本体。残り時間・世代番号・世代の絶対deadlineを受け取る。
+    /// 世代番号とdeadlineは、deadline超過で置き換わった旧世代の処理が
+    /// 後から結果を適用しないための照合に使う（適用フェーズの各変更の
+    /// 直前に検証する）。
+    typealias Operation = @Sendable (_ remaining: Duration, _ generation: Int, _ deadline: ContinuousClock.Instant) async throws -> Void
 
     private struct Waiter {
         let generation: Int
@@ -146,7 +147,7 @@ actor ToolSyncCoordinator {
             }
             pending = false
             do {
-                try await operation(remaining, generation)
+                try await operation(remaining, generation, deadline)
             } catch {
                 guard isCurrent(generation) else { throw error }
                 // deadline超過後の失敗（タイムアウトによるキャンセル含む）は

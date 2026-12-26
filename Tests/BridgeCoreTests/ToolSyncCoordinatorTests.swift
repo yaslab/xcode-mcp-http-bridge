@@ -69,7 +69,7 @@ struct ToolSyncCoordinatorTests {
         // 絶対deadline共有では250msで全員タイムアウトになる。
         let coordinator = ToolSyncCoordinator()
         let recorder = Recorder()
-        let operation: ToolSyncCoordinator.Operation = { remaining, _ in
+        let operation: ToolSyncCoordinator.Operation = { remaining, _, _ in
             recorder.record(remaining)
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -98,7 +98,7 @@ struct ToolSyncCoordinatorTests {
     @Test func waiterCancellationResumesPromptly() async throws {
         let coordinator = ToolSyncCoordinator()
         let gate = Gate()
-        let operation: ToolSyncCoordinator.Operation = { _, _ in await gate.wait() }
+        let operation: ToolSyncCoordinator.Operation = { _, _, _ in await gate.wait() }
         let first = Task { try await coordinator.sync(timeout: .seconds(60), operation: operation) }
         try await waitUntilWaiters(coordinator, 1)
         let waiter = Task { try await coordinator.sync(timeout: .seconds(60), operation: operation) }
@@ -120,7 +120,7 @@ struct ToolSyncCoordinatorTests {
     @Test func shutdownResumesAllWaiters() async throws {
         let coordinator = ToolSyncCoordinator()
         let gate = Gate()
-        let operation: ToolSyncCoordinator.Operation = { _, _ in await gate.wait() }
+        let operation: ToolSyncCoordinator.Operation = { _, _, _ in await gate.wait() }
         let first = Task { try await coordinator.sync(timeout: .seconds(60), operation: operation) }
         try await waitUntilWaiters(coordinator, 1)
         let waiter = Task { try await coordinator.sync(timeout: .seconds(60), operation: operation) }
@@ -142,7 +142,7 @@ struct ToolSyncCoordinatorTests {
     @Test func waiterOwnTimeoutShorterThanGeneration() async throws {
         let coordinator = ToolSyncCoordinator()
         let gate = Gate()
-        let operation: ToolSyncCoordinator.Operation = { _, _ in await gate.wait() }
+        let operation: ToolSyncCoordinator.Operation = { _, _, _ in await gate.wait() }
         let first = Task { try await coordinator.sync(timeout: .seconds(60), operation: operation) }
         try await waitUntilWaiters(coordinator, 1)
 
@@ -160,7 +160,7 @@ struct ToolSyncCoordinatorTests {
     @Test func operationErrorResumesAllWaitersAndNextSyncSucceeds() async throws {
         let coordinator = ToolSyncCoordinator()
         let gate = Gate()
-        let failing: ToolSyncCoordinator.Operation = { _, _ in
+        let failing: ToolSyncCoordinator.Operation = { _, _, _ in
             await gate.wait()
             throw TestError.operation
         }
@@ -179,7 +179,7 @@ struct ToolSyncCoordinatorTests {
 
         // エラー後も次の同期は新しい世代で成功できる。
         let recorder = Recorder()
-        try await coordinator.sync(timeout: .seconds(60)) { remaining, _ in
+        try await coordinator.sync(timeout: .seconds(60)) { remaining, _, _ in
             recorder.record(remaining)
         }
         #expect(recorder.count == 1)
@@ -191,7 +191,7 @@ struct ToolSyncCoordinatorTests {
         // キャンセルに応じない処理でもdeadlineで世代が終わる。
         let started = ContinuousClock.now
         await #expect(throws: ToolSyncError.self) {
-            try await coordinator.sync(timeout: .milliseconds(50)) { _, _ in
+            try await coordinator.sync(timeout: .milliseconds(50)) { _, _, _ in
                 await gate.wait()
             }
         }
@@ -200,7 +200,7 @@ struct ToolSyncCoordinatorTests {
 
         // タイムアウト後の次の同期（次initialize相当）は成功する。
         let recorder = Recorder()
-        try await coordinator.sync(timeout: .seconds(60)) { remaining, _ in
+        try await coordinator.sync(timeout: .seconds(60)) { remaining, _, _ in
             recorder.record(remaining)
         }
         #expect(recorder.count == 1)
@@ -209,7 +209,7 @@ struct ToolSyncCoordinatorTests {
     @Test func sequentialSyncsStartNewGenerations() async throws {
         let coordinator = ToolSyncCoordinator()
         let recorder = Recorder()
-        let operation: ToolSyncCoordinator.Operation = { remaining, _ in
+        let operation: ToolSyncCoordinator.Operation = { remaining, _, _ in
             recorder.record(remaining)
         }
         try await coordinator.sync(timeout: .milliseconds(500), operation: operation)
@@ -222,7 +222,7 @@ struct ToolSyncCoordinatorTests {
     @Test func zeroTimeoutFailsImmediately() async {
         let coordinator = ToolSyncCoordinator()
         await #expect(throws: ToolSyncError.self) {
-            try await coordinator.sync(timeout: .zero) { _, _ in }
+            try await coordinator.sync(timeout: .zero) { _, _, _ in }
         }
     }
 }
