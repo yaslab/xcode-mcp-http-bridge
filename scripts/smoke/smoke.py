@@ -11,21 +11,33 @@
   list-tools FILE                     tools/list結果（JSON）のツール一覧を出す
   pick-readonly-tool FILE             安全な読み取り系ツール名を出す（無ければ空）
   plan-tool-call FILE CANDIDATES PATH IDVALUE
-                                      候補ツールとinputSchemaに合わせた引数を
-                                      "名前<TAB>arguments JSON" で出す
-  extract-identifier FILE             応答から tabIdentifier 等を拾う（無ければ空）
+                                      候補ツール（完全一致のみ）とinputSchemaに
+                                      合わせた引数を "名前<TAB>arguments JSON" で出す。
+                                      必須引数（識別子等）を埋められなければ
+                                      呼び出し前エラーとして終了コード3
+  extract-identifier FILE [--request-id ID]
+                                      最終レスポンスから tabIdentifier 等を拾う
+                                      （structuredContent → content.text内JSON →
+                                      通常テキストの順。無ければ空）
   check-result FILE --request-id ID --curl-exit N --http-code N [--expected-http N]
                                       成功条件（curl正常終了・HTTPステータス・
                                       ID一致の最終レスポンス・errorなし・resultあり・
                                       isErrorでない）を満たさなければ終了コード1
+  check-build-result FILE --request-id ID --curl-exit N --http-code N
+                                      check-resultに加え、構造化データに
+                                      ビルド失敗が示されていれば終了コード1
   pending-ids                         stdinの mcp-server status JSON から
-                                      保留中の承認idを1行1件で出す（開始前スナップショット用）
+                                      保留中の承認idを1行1件で出す（開始前スナップショット用）。
+                                      構造が不正なら0件と区別して終了コード1
   error-kind FILE --request-id ID     最終レスポンスのエラー種別を出す
                                       （none / approval / timeout / other）
   approvable --baseline FILE --agent-name NAME [--agent-path PATH]
-             --real-workspace PATH
+             [--real-workspace PATH] [--allowed-folder-roots PATH:...]
                                       stdinの status JSON から、このスモークが
                                       承認してよい保留だけを "種別<TAB>id" で出す。
+                                      --agent-path か --real-workspace のどちらか必須
+                                      （名前だけでは承認しない）。フォルダは
+                                      ワークスペース自体か、明示した許容ルートのみ。
                                       対象外・識別できないものは理由をstderrに出して除く
 """
 
@@ -136,6 +148,77 @@ def check_result(text, request_id, curl_exit, http_code, expected_http=200):
     return reasons
 
 
+_BUILD_SUCCESS_KEYS = {"success", "succeeded", "buildsucceeded", "issuccess", "buildsuccess"}
+_BUILD_STATUS_KEYS = {"status", "state", "result", "buildstatus", "buildresult", "outcome"}
+_BUILD_FAILURE_VALUES = {"failed", "failure", "error", "buildfailed", "build_failed", "unsuccessful"}
+_BUILD_ERROR_COUNT_KEYS = {"errorcount", "errorscount", "numberoferrors", "builderrorcount"}
+
+
+def _structured_values(result):
+    """result の構造化データ候補（structuredContent と content.text 内JSON）。"""
+    values = []
+    structured = result.get("structuredContent")
+    if isinstance(structured, (dict, list)):
+        values.append(structured)
+    content = result.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                try:
+                    parsed = json.loads(item["text"].strip())
+                except Exception:
+                    continue  # 通常テキストは構造化データではない
+                if isinstance(parsed, (dict, list)):
+                    values.append(parsed)
+    return values
+
+
+def _build_failure_reasons(value, path="structuredContent"):
+    """構造化データが明示するビルド失敗の理由一覧。未知の形は失敗にしない。"""
+    reasons = []
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            reasons.extend(_build_failure_reasons(item, f"{path}[{index}]"))
+        return reasons
+    if not isinstance(value, dict):
+        return reasons
+    for key, item in value.items():
+        normalized = re.sub(r"[^a-z]", "", str(key).lower())
+        if normalized in _BUILD_SUCCESS_KEYS and item is False:
+            reasons.append(f"build result {path}.{key} is false")
+        elif normalized in _BUILD_STATUS_KEYS and isinstance(item, str):
+            if item.strip().lower() in _BUILD_FAILURE_VALUES:
+                reasons.append(f"build result {path}.{key} is {item!r}")
+        elif normalized in _BUILD_ERROR_COUNT_KEYS and isinstance(item, (int, float)):
+            if not isinstance(item, bool) and item > 0:
+                reasons.append(f"build result {path}.{key} is {item}")
+        elif normalized in ("exitcode", "exitstatus") and isinstance(item, int):
+            if not isinstance(item, bool) and item != 0:
+                reasons.append(f"build result {path}.{key} is {item}")
+        elif normalized == "errors" and isinstance(item, list) and item:
+            reasons.append(f"build result {path}.{key} has {len(item)} error(s)")
+        if isinstance(item, (dict, list)):
+            reasons.extend(_build_failure_reasons(item, f"{path}.{key}"))
+    return reasons
+
+
+def check_build_result(text, request_id, curl_exit, http_code, expected_http=200):
+    """check_result に加え、構造化データが示すビルド失敗も失敗にする。
+
+    isError が立っていなくても structuredContent / content.text 内JSON に
+    success=false や status=failed 等があれば成功扱いにしない。構造化
+    データが無い・未知の形の場合は check_result の判定だけを使う。
+    """
+    reasons = check_result(text, request_id, curl_exit, http_code, expected_http)
+    payloads, _errors = parse_payloads(text)
+    response = final_response(payloads, request_id)
+    result = response.get("result") if isinstance(response, dict) else None
+    if isinstance(result, dict):
+        for value in _structured_values(result):
+            reasons.extend(_build_failure_reasons(value))
+    return reasons
+
+
 APPROVAL_PHRASE = "waiting for the user to approve this request"
 TIMEOUT_PHRASES = (
     "hasResolvedInitialRunDestination",
@@ -212,7 +295,7 @@ def cmd_extract_response(args):
     return 0
 
 
-def cmd_check_result(args):
+def cmd_check_result(args, checker=check_result, command="check-result"):
     positional, options = _parse_options(
         args, ["--request-id", "--curl-exit", "--http-code", "--expected-http"]
     )
@@ -224,11 +307,11 @@ def cmd_check_result(args):
         or not options["--http-code"]
     ):
         print(
-            "usage: check-result FILE --request-id ID --curl-exit N --http-code N [--expected-http N]",
+            f"usage: {command} FILE --request-id ID --curl-exit N --http-code N [--expected-http N]",
             file=sys.stderr,
         )
         return 2
-    reasons = check_result(
+    reasons = checker(
         read_text(positional[0]),
         options["--request-id"],
         int(options["--curl-exit"]),
@@ -262,17 +345,21 @@ def cmd_pick_readonly_tool(path):
     return 0
 
 
+class PlanError(Exception):
+    """ツールは見つかったが必須引数を埋められない（呼び出し前エラー）。"""
+
+
 def plan_tool_call(tools_list, candidates, path_value, id_value):
-    """(ツール名, arguments dict) を返す。候補が無ければ None。"""
+    """(ツール名, arguments dict) を返す。完全一致する候補が無ければ None。
+
+    部分一致はしない。候補 "Build" が GetBuildLog / BuildSettings のような
+    ビルドを実行しないツールを拾って成功扱いになるのを防ぐため、候補は
+    実際に呼んでよいツール名を完全な形で列挙すること。
+    必須引数（tabIdentifier 等の識別子を含む）を埋められない場合は
+    PlanError を投げ、呼び出し前に明確に失敗させる。
+    """
     tools = {t.get("name"): t for t in tools_list}
     name = next((c for c in candidates if c in tools), None)
-    if name is None:
-        # 部分一致でも探す（例: BuildProject / XcodeBuildProject）
-        for candidate in candidates:
-            hit = [n for n in tools if n and candidate.lower() in n.lower()]
-            if hit:
-                name = sorted(hit, key=len)[0]
-                break
     if name is None:
         return None
     schema = tools[name].get("inputSchema") or {}
@@ -292,16 +379,38 @@ def plan_tool_call(tools_list, candidates, path_value, id_value):
             args[key] = spec["enum"][0]
     missing = required - set(args)
     if missing:
-        print(f"[smoke] WARNING: required args not filled for {name}: {sorted(missing)}", file=sys.stderr)
+        identifier_missing = [
+            key
+            for key in sorted(missing)
+            if "tab" in key.lower() or "identifier" in key.lower() or key.lower().endswith("id")
+        ]
+        detail = (
+            f"required identifier(s) {identifier_missing} not available "
+            "(not found in the open-workspace response); "
+            if identifier_missing
+            else ""
+        )
+        raise PlanError(
+            f"{detail}required argument(s) {sorted(missing)} for {name} "
+            "could not be filled; refusing to call it"
+        )
     return name, args
 
 
 def cmd_plan_tool_call(path, candidates_csv, path_value, id_value):
     tools_list = load_tools(path)
     candidates = [c for c in candidates_csv.split(",") if c]
-    planned = plan_tool_call(tools_list, candidates, path_value, id_value)
+    try:
+        planned = plan_tool_call(tools_list, candidates, path_value, id_value)
+    except PlanError as e:
+        print(f"[smoke] {e}", file=sys.stderr)
+        return 3
     if planned is None:
         names = sorted(t.get("name") for t in tools_list if t.get("name"))
+        print(
+            f"[smoke] no exact match for candidate tool(s) {candidates}",
+            file=sys.stderr,
+        )
         print("available tools:", ", ".join(names), file=sys.stderr)
         return 1
     name, args = planned
@@ -309,15 +418,98 @@ def cmd_plan_tool_call(path, candidates_csv, path_value, id_value):
     return 0
 
 
-def extract_identifier(text):
-    m = re.search(r'"(?:tabIdentifier|workspaceIdentifier|identifier)"\s*:\s*"([^"]+)"', text)
-    if not m:
-        m = re.search(r"tabIdentifier:\s*([0-9A-Fa-f-]{36})", text)
-    return m.group(1) if m else ""
+IDENTIFIER_KEYS = ("tabIdentifier", "workspaceIdentifier", "identifier")
 
 
-def cmd_extract_identifier(path):
-    print(extract_identifier(read_text(path)))
+def _find_identifier(value):
+    """dict/list を再帰的に探し、キー優先順位で識別子を返す（無ければ空）。"""
+    for key in IDENTIFIER_KEYS:
+        found = _find_identifier_for_key(value, key)
+        if found:
+            return found
+    return ""
+
+
+def _find_identifier_for_key(value, key):
+    if isinstance(value, dict):
+        item = value.get(key)
+        if isinstance(item, str) and item:
+            return item
+        if isinstance(item, (int, float)) and not isinstance(item, bool):
+            return str(item)
+        for nested in value.values():
+            found = _find_identifier_for_key(nested, key)
+            if found:
+                return found
+    elif isinstance(value, list):
+        for nested in value:
+            found = _find_identifier_for_key(nested, key)
+            if found:
+                return found
+    return ""
+
+
+def extract_identifier(text, request_id=None):
+    """最終レスポンスから識別子を拾う（無ければ空）。
+
+    優先順位: result.structuredContent → result.content[].text 内JSON →
+    通常テキストへの正規表現。進捗通知など最終レスポンス以外は見ない
+    （通知中の別識別子を拾わないため）。request_id 省略時は、method を
+    持たず result を持つ最後のペイロードを最終レスポンスとみなす。
+    """
+    payloads, _errors = parse_payloads(text)
+    if request_id is not None:
+        response = final_response(payloads, request_id)
+    else:
+        results = [
+            payload
+            for payload in payloads
+            if "method" not in payload and isinstance(payload.get("result"), dict)
+        ]
+        response = results[-1] if results else None
+    if not isinstance(response, dict):
+        return ""
+    result = response.get("result")
+    if not isinstance(result, dict):
+        return ""
+    structured = result.get("structuredContent")
+    if isinstance(structured, (dict, list)):
+        found = _find_identifier(structured)
+        if found:
+            return found
+    plain_texts = []
+    content = result.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if not (isinstance(item, dict) and isinstance(item.get("text"), str)):
+                continue
+            try:
+                parsed = json.loads(item["text"].strip())
+            except Exception:
+                plain_texts.append(item["text"])
+                continue
+            if isinstance(parsed, (dict, list)):
+                found = _find_identifier(parsed)
+                if found:
+                    return found
+            else:
+                plain_texts.append(item["text"])
+    for plain in plain_texts:
+        for key in IDENTIFIER_KEYS[:2]:  # 通常テキストでは汎用すぎる identifier は拾わない
+            m = re.search(
+                rf'"?{key}"?\s*[:=]\s*"?([A-Za-z0-9][A-Za-z0-9_-]*)', plain
+            )
+            if m:
+                return m.group(1)
+    return ""
+
+
+def cmd_extract_identifier(args):
+    positional, options = _parse_options(args, ["--request-id"])
+    if positional is None or len(positional) != 1:
+        print("usage: extract-identifier FILE [--request-id ID]", file=sys.stderr)
+        return 2
+    print(extract_identifier(read_text(positional[0]), options["--request-id"] or None))
     return 0
 
 
@@ -345,11 +537,45 @@ def _pending_items(data):
                 yield label, item
 
 
+def validate_status(data):
+    """mcp-server status JSON の構造を検証し、不正なら理由を返す（正常なら None）。
+
+    error だけのJSONや permission の無いJSONを「保留0件」と誤認しないため、
+    permission オブジェクトと既知の2配列（各要素は id / status を持つ
+    オブジェクト）が揃っていることまで確認する。
+    """
+    if not isinstance(data, dict):
+        return "status JSON is not an object"
+    permission = data.get("permission")
+    if not isinstance(permission, dict):
+        if "error" in data:
+            return f"status JSON contains an error and no permission object: {data['error']!r}"
+        return "status JSON has no permission object"
+    for key in ("pendingAgentApprovals", "pendingFolderApprovals"):
+        items = permission.get(key)
+        if not isinstance(items, list):
+            return f"status JSON permission.{key} is missing or not a list"
+        for item in items:
+            if not isinstance(item, dict):
+                return f"status JSON permission.{key} contains a non-object item"
+            if not isinstance(item.get("id"), str) or not item["id"]:
+                return f"status JSON permission.{key} item has no id"
+            if not isinstance(item.get("status"), str) or not item["status"]:
+                return f"status JSON permission.{key} item has no status"
+    return None
+
+
 def pending_ids(data):
-    """保留中（status == "pending"）の承認id一覧。開始前スナップショット用。"""
+    """保留中（status == "pending"）の承認id一覧。開始前スナップショット用。
+
+    構造が不正な場合は ValueError（取得失敗を0件と区別するため）。
+    """
+    problem = validate_status(data)
+    if problem:
+        raise ValueError(problem)
     ids = []
     for _label, item in _pending_items(data):
-        if item.get("status") == "pending" and isinstance(item.get("id"), str):
+        if item.get("status") == "pending":
             ids.append(item["id"])
     return ids
 
@@ -368,6 +594,14 @@ def _is_within(path, root):
 
 def _agent_rejection(item, agent_name, agent_path, real_workspace):
     """対象エージェントでなければ理由を、対象なら None を返す。"""
+    if not agent_path and not real_workspace:
+        # 名前（とパスの末尾）だけでは同名の別バイナリと区別できない。
+        return (
+            "neither agent path nor workspace was given; "
+            "refusing to approve by name alone"
+        )
+    if agent_path and not agent_path.startswith("/"):
+        return f"expected agent path {agent_path!r} is not absolute"
     subject = item.get("subject")
     agent = subject.get("agent") if isinstance(subject, dict) else None
     detail = agent.get("_0") if isinstance(agent, dict) else None
@@ -386,17 +620,39 @@ def _agent_rejection(item, agent_name, agent_path, real_workspace):
     if agent_path:
         if _normalize_path(path) != _normalize_path(agent_path):
             return f"agent path {path!r} != expected {agent_path!r}"
-    elif real_workspace and not _is_within(path, real_workspace):
+    elif not real_workspace.startswith("/"):
+        return f"workspace {real_workspace!r} is not absolute"
+    elif not _is_within(path, real_workspace):
         # 既定ではワークスペース配下でビルドされたブリッジだけを対象にする。
         # 別の場所に置いたブリッジは --agent-path で明示すること。
         return f"agent path {path!r} is outside the workspace {real_workspace!r}"
     return None
 
 
-def _folder_rejection(item, real_workspace):
-    """対象フォルダでなければ理由を、対象なら None を返す。"""
+def _is_broad_root(path, real_workspace):
+    """ホーム等、広範囲すぎるルートか。ワークスペース自体は除く。"""
+    normalized = _normalize_path(path)
+    if normalized == _normalize_path(real_workspace):
+        # ワークスペース自体がホームや "/" の場合だけは広範囲として扱う。
+        return normalized in ("/", "/Users", "/home", _normalize_path(os.path.expanduser("~")))
+    if normalized in ("/", "/Users", "/home", _normalize_path(os.path.expanduser("~"))):
+        return True
+    # /Users/<user> や /home/<user>（ホーム）など、要素2つ以下は広すぎる。
+    return len([c for c in normalized.split("/") if c]) < 3
+
+
+def _folder_rejection(item, real_workspace, allowed_folder_roots=()):
+    """対象フォルダでなければ理由を、対象なら None を返す。
+
+    基本はワークスペース自体（subtreeRoot == ワークスペース）だけを承認する。
+    実ログでは subtreeRoot がワークスペースの親になることがあったため、
+    親などが必要な場合は allowed_folder_roots で明示したルートだけを
+    追加で許す。ホーム等の広範囲ルートは明示されても承認しない。
+    """
     if not real_workspace:
         return "real workspace not given; cannot identify folder request"
+    if not real_workspace.startswith("/"):
+        return f"workspace {real_workspace!r} is not absolute"
     subject = item.get("subject")
     folder = subject.get("folder") if isinstance(subject, dict) else None
     detail = folder.get("_0") if isinstance(folder, dict) else None
@@ -406,22 +662,38 @@ def _folder_rejection(item, real_workspace):
     project_name = detail.get("projectName")
     if not isinstance(subtree_root, str) or not subtree_root.startswith("/"):
         return "subtreeRoot missing or not absolute"
-    # "/" や単一要素のルートは広すぎるため対象にしない。
-    if len([c for c in _normalize_path(subtree_root).split("/") if c]) < 2:
-        return f"subtreeRoot {subtree_root!r} is too broad"
-    if not _is_within(real_workspace, subtree_root):
-        return f"subtreeRoot {subtree_root!r} does not contain workspace {real_workspace!r}"
+    normalized_root = _normalize_path(subtree_root)
+    if _is_broad_root(normalized_root, real_workspace):
+        return f"subtreeRoot {subtree_root!r} is too broad (home or wider)"
+    if normalized_root != _normalize_path(real_workspace):
+        allowed = {_normalize_path(root) for root in allowed_folder_roots if root}
+        if normalized_root not in allowed:
+            return (
+                f"subtreeRoot {subtree_root!r} is neither the workspace itself "
+                "nor an explicitly allowed folder root"
+            )
+        if not _is_within(real_workspace, normalized_root):
+            return (
+                f"allowed subtreeRoot {subtree_root!r} does not contain "
+                f"workspace {real_workspace!r}"
+            )
     if project_name != os.path.basename(_normalize_path(real_workspace)):
         return f"projectName {project_name!r} != workspace name"
     return None
 
 
-def approvable_requests(data, baseline_ids, agent_name, agent_path, real_workspace):
+def approvable_requests(
+    data, baseline_ids, agent_name, agent_path, real_workspace, allowed_folder_roots=()
+):
     """承認してよい保留 [(種別, id), ...] と、除いたもの [(種別, id, 理由), ...]。
 
     テスト開始前から存在した要求（baseline_ids）、対象エージェント／
     対象フォルダと確認できない要求、未知の形式の要求は承認しない。
+    status の構造が不正な場合は ValueError（取得失敗を0件と区別するため）。
     """
+    problem = validate_status(data)
+    if problem:
+        raise ValueError(problem)
     approved, skipped = [], []
     seen = set()
     for label, item in _pending_items(data):
@@ -441,7 +713,7 @@ def approvable_requests(data, baseline_ids, agent_name, agent_path, real_workspa
         if label == "agent":
             reason = _agent_rejection(item, agent_name, agent_path, real_workspace)
         else:
-            reason = _folder_rejection(item, real_workspace)
+            reason = _folder_rejection(item, real_workspace, allowed_folder_roots)
         if reason:
             skipped.append((label, request_id, reason))
         else:
@@ -461,13 +733,25 @@ def cmd_pending_ids():
     if data is None:
         print("[smoke] mcp-server status was not parseable JSON", file=sys.stderr)
         return 1
-    for request_id in pending_ids(data):
+    try:
+        ids = pending_ids(data)
+    except ValueError as e:
+        # 取得・構造の失敗。保留0件（空出力・終了コード0）と区別する。
+        print(f"[smoke] mcp-server status is invalid: {e}", file=sys.stderr)
+        return 1
+    for request_id in ids:
         print(request_id)
     return 0
 
 
 def cmd_approvable(args):
-    options = {"--baseline": "", "--agent-name": "", "--agent-path": "", "--real-workspace": ""}
+    options = {
+        "--baseline": "",
+        "--agent-name": "",
+        "--agent-path": "",
+        "--real-workspace": "",
+        "--allowed-folder-roots": "",
+    }
     it = iter(args)
     for arg in it:
         if arg not in options:
@@ -476,6 +760,13 @@ def cmd_approvable(args):
         options[arg] = next(it, "")
     if not options["--agent-name"]:
         print("--agent-name is required", file=sys.stderr)
+        return 2
+    if not options["--agent-path"] and not options["--real-workspace"]:
+        print(
+            "[smoke] --agent-path or --real-workspace is required; "
+            "refusing to auto-approve by agent name alone",
+            file=sys.stderr,
+        )
         return 2
     baseline_ids = set()
     if options["--baseline"]:
@@ -489,17 +780,42 @@ def cmd_approvable(args):
     if data is None:
         print("[smoke] mcp-server status was not parseable JSON; approving nothing", file=sys.stderr)
         return 1
-    approved, skipped = approvable_requests(
-        data,
-        baseline_ids,
-        options["--agent-name"],
-        options["--agent-path"],
-        options["--real-workspace"],
-    )
+    allowed_folder_roots = [
+        root for root in options["--allowed-folder-roots"].split(":") if root
+    ]
+    try:
+        approved, skipped = approvable_requests(
+            data,
+            baseline_ids,
+            options["--agent-name"],
+            options["--agent-path"],
+            options["--real-workspace"],
+            allowed_folder_roots,
+        )
+    except ValueError as e:
+        print(f"[smoke] mcp-server status is invalid: {e}; approving nothing", file=sys.stderr)
+        return 1
     for label, request_id, reason in skipped:
         print(f"[smoke] not approving {label} request {request_id}: {reason}", file=sys.stderr)
     for label, request_id in approved:
         print(label + "\t" + request_id)
+    return 0
+
+
+def cmd_build_tool_call(request_id, name, args_json):
+    try:
+        request_id_value = int(request_id)
+    except ValueError:
+        request_id_value = request_id
+    try:
+        arguments = json.loads(args_json) if args_json else {}
+    except json.JSONDecodeError as e:
+        print(f"[smoke] invalid tool arguments JSON: {e}", file=sys.stderr)
+        return 2
+    if not isinstance(arguments, dict):
+        print("[smoke] tool arguments must be a JSON object", file=sys.stderr)
+        return 2
+    print(json.dumps({"jsonrpc": "2.0", "id": request_id_value, "method": "tools/call", "params": {"name": name, "arguments": arguments}}))
     return 0
 
 
@@ -518,10 +834,12 @@ def main(argv):
         return cmd_pick_readonly_tool(*args)
     if command == "plan-tool-call" and len(args) == 4:
         return cmd_plan_tool_call(*args)
-    if command == "extract-identifier" and len(args) == 1:
-        return cmd_extract_identifier(*args)
+    if command == "extract-identifier":
+        return cmd_extract_identifier(args)
     if command == "check-result":
         return cmd_check_result(args)
+    if command == "check-build-result":
+        return cmd_check_result(args, checker=check_build_result, command="check-build-result")
     if command == "error-kind":
         return cmd_error_kind(args)
     if command == "pending-ids" and not args:

@@ -6,12 +6,18 @@
 # ワークスペースはコンテナ側パス（SMOKE_CONTAINER_WORKSPACE）で開き、
 # ブリッジのパスマッピングで実パスへ変換されることを確認する。
 # 承認待ちが出たら mcp-server status から保留を拾って承認し、リトライする。
-# ただし自動承認は既定で無効。SMOKE_AUTO_APPROVE=1 のときだけ、テスト開始前
-# からあった要求を除き、対象エージェント（SMOKE_AGENT_NAME、既定
-# xcode-mcp-http-bridge。パスは SMOKE_REAL_WORKSPACE 配下か SMOKE_AGENT_PATH
-# と一致するもの）と対象フォルダ（SMOKE_REAL_WORKSPACE を含む subtreeRoot で
-# projectName が一致するもの）と確認できた要求だけを --for-24-hours で承認する。
+# ただし自動承認は既定で無効。SMOKE_AUTO_APPROVE=1 のときは
+# SMOKE_AGENT_PATH か SMOKE_REAL_WORKSPACE のどちらかが必須（名前だけでは
+# 承認しない）。テスト開始前からあった要求を除き、対象エージェント
+# （SMOKE_AGENT_NAME、既定 xcode-mcp-http-bridge。パスは
+# SMOKE_REAL_WORKSPACE 配下か SMOKE_AGENT_PATH と一致するもの）と
+# 対象フォルダ（subtreeRoot が SMOKE_REAL_WORKSPACE 自体か、
+# SMOKE_ALLOWED_FOLDER_ROOTS で明示した許容ルートで、projectName が
+# 一致するもの。ホーム等の広範囲ルートは明示されても拒否）と確認できた
+# 要求だけを --for-24-hours で承認する。
 # 識別できない要求や未知の形式の要求は承認しない。永続承認（--always）は使わない。
+# mcp-server status の終了コードとJSON構造（permission等）を確認し、
+# 取得失敗は保留0件と区別して扱う（自動承認時は開始前に失敗させる）。
 # permittedFolders にワークスペースが入っていても、エージェント承認
 # （pendingAgentApprovals）とフォルダ承認（pendingFolderApprovals、
 # subtreeRoot が親ディレクトリの場合がある）は別途必要なことがある。
@@ -39,6 +45,10 @@ OPEN_RETRY_DELAY="${SMOKE_OPEN_RETRY_DELAY:-15}"
 AUTO_APPROVE="${SMOKE_AUTO_APPROVE:-0}"
 AGENT_NAME="${SMOKE_AGENT_NAME:-xcode-mcp-http-bridge}"
 AGENT_PATH="${SMOKE_AGENT_PATH:-}"
+# フォルダ承認でワークスペース自体以外に許す subtreeRoot（コロン区切り）。
+# 実ログでは subtreeRoot がワークスペースの親になることがあったため、
+# 必要な場合だけその親を明示する。ホーム等は smoke.py 側で拒否される。
+ALLOWED_FOLDER_ROOTS="${SMOKE_ALLOWED_FOLDER_ROOTS:-}"
 # テスト開始前に保留中だった承認idのスナップショット。取得できなければ
 # 自動承認はしない（開始前からあった無関係な要求と区別できないため）。
 BASELINE_FILE="$WORKDIR/pending-baseline.txt"
@@ -56,20 +66,55 @@ LAST_CURL_EXIT=0
 # 直近の approve_pending で承認に成功した件数。
 APPROVED_COUNT=0
 
+# 自動承認の設定が対象を特定できる形になっているか確認する。
+# SMOKE_AUTO_APPROVE=1 で対象エージェントパスもワークスペースも未設定なら、
+# 名前だけで承認することになるため開始前に失敗させる。
+validate_auto_approve_config() {
+  if [ "$AUTO_APPROVE" = "1" ] && [ -z "$AGENT_PATH" ] && [ -z "$REAL_WORKSPACE" ]; then
+    log "SMOKE_AUTO_APPROVE=1 requires SMOKE_AGENT_PATH or SMOKE_REAL_WORKSPACE; refusing to auto-approve by agent name alone"
+    return 1
+  fi
+  return 0
+}
+
+# mcp-server status を読み、終了コードを確認して STATUS_JSON に入れる。
+# $1: JSONの保存先, $2: stderrの保存先。異常終了・空出力は失敗として
+# 返し、保留0件とは区別する（構造の検証は smoke.py 側で行う）。
+STATUS_JSON=""
+read_mcp_status() {
+  local status_exit
+  STATUS_JSON="$(xcrun mcp-server status --format json 2>"$2")"
+  status_exit=$?
+  if [ "$status_exit" != "0" ]; then
+    log "xcrun mcp-server status exited with code $status_exit"
+    cat "$2" >&2 || true
+    STATUS_JSON=""
+    return 1
+  fi
+  if [ -z "$STATUS_JSON" ]; then
+    log "xcrun mcp-server status produced no output"
+    cat "$2" >&2 || true
+    return 1
+  fi
+  printf '%s\n' "$STATUS_JSON" > "$1"
+  return 0
+}
+
 # テスト開始前に保留中だった承認idを記録する。承認待ちが起きる前に
 # 呼ぶこと。取得に失敗したら BASELINE_CAPTURED=0 のままにし、
-# approve_pending は何も承認しない。
+# approve_pending は何も承認しない。構造が不正なJSONも取得失敗として
+# 扱い、保留0件（空のスナップショットで成功）とは区別する。
 capture_pending_baseline() {
-  local status_json
   BASELINE_CAPTURED=0
-  status_json="$(xcrun mcp-server status --format json 2>/dev/null || true)"
-  [ -n "$status_json" ] || { log "could not read mcp-server status for the approval baseline"; return 1; }
-  echo "$status_json" > "$WORKDIR/mcp-server-status-baseline.json"
-  if printf '%s' "$status_json" | python3 "$SMOKE_PY" pending-ids > "$BASELINE_FILE"; then
+  if ! read_mcp_status "$WORKDIR/mcp-server-status-baseline.json" "$WORKDIR/mcp-server-status-baseline.err"; then
+    log "could not read mcp-server status for the approval baseline"
+    return 1
+  fi
+  if printf '%s' "$STATUS_JSON" | python3 "$SMOKE_PY" pending-ids > "$BASELINE_FILE"; then
     BASELINE_CAPTURED=1
     log "approval baseline: $(grep -c . "$BASELINE_FILE" || true) request(s) already pending before the smoke test"
   else
-    log "could not parse mcp-server status for the approval baseline"
+    log "mcp-server status for the approval baseline was not valid (see above); not treating it as zero pending requests"
     return 1
   fi
 }
@@ -79,26 +124,37 @@ capture_pending_baseline() {
 # 永続承認を避けるため --for-24-hours のみ使い、--always へは
 # フォールバックしない。1件以上承認できたら終了コード0、それ以外は1。
 approve_pending() {
-  local status_json ids kind id
+  local ids ids_exit kind id
   APPROVED_COUNT=0
   if [ "$AUTO_APPROVE" != "1" ]; then
     log "auto-approve is disabled (set SMOKE_AUTO_APPROVE=1 to enable); approve the pending request manually via Xcode or 'xcrun mcp-server approve <id> --for-24-hours'"
+    return 1
+  fi
+  if ! validate_auto_approve_config; then
     return 1
   fi
   if [ "$BASELINE_CAPTURED" != "1" ]; then
     log "approval baseline was not captured; refusing to auto-approve (cannot tell pre-existing requests apart)"
     return 1
   fi
-  status_json="$(xcrun mcp-server status --format json 2>/dev/null || true)"
-  [ -n "$status_json" ] || return 1
-  echo "$status_json" > "$WORKDIR/mcp-server-status.json"
+  if ! read_mcp_status "$WORKDIR/mcp-server-status.json" "$WORKDIR/mcp-server-status.err"; then
+    log "could not read mcp-server status; approving nothing"
+    return 1
+  fi
   # 対象の判定は scripts/smoke/smoke.py の approvable_requests を参照。
   # 対象外・識別できない要求は理由付きでstderr（ログ）に出て、承認されない。
-  ids="$(printf '%s' "$status_json" | python3 "$SMOKE_PY" approvable \
+  # status の構造が不正な場合もここで失敗し、何も承認しない。
+  ids="$(printf '%s' "$STATUS_JSON" | python3 "$SMOKE_PY" approvable \
     --baseline "$BASELINE_FILE" \
     --agent-name "$AGENT_NAME" \
     --agent-path "$AGENT_PATH" \
-    --real-workspace "$REAL_WORKSPACE" || true)"
+    --real-workspace "$REAL_WORKSPACE" \
+    --allowed-folder-roots "$ALLOWED_FOLDER_ROOTS")"
+  ids_exit=$?
+  if [ "$ids_exit" != "0" ]; then
+    log "could not determine approvable requests from mcp-server status (exit $ids_exit); approving nothing"
+    return 1
+  fi
   while IFS="$(printf '\t')" read -r kind id; do
     [ -n "$id" ] || continue
     log "approving pending $kind request: $id (--for-24-hours)"
@@ -209,16 +265,20 @@ call_tool_with_approval_retry() {
   done
 }
 
-# tools/listから候補ツールを探し、inputSchemaに合わせて引数を組み立てる。
+# tools/listから候補ツールを完全一致で探し、inputSchemaに合わせて引数を
+# 組み立てる。部分一致はしない（GetBuildLog 等のビルドを実行しない
+# ツールを拾わないため）。
 # $1: 候補名（カンマ区切り）, $2: パスとして渡す値, $3: 識別子として渡す値（空可）
-# 標準出力: "ツール名<TAB>arguments JSON"。見つからなければ終了コード1。
+# 標準出力: "ツール名<TAB>arguments JSON"。完全一致が無ければ終了コード1、
+# 必須引数（識別子等）を埋められなければ呼び出し前エラーとして終了コード3。
 plan_tool_call() {
   python3 "$SMOKE_PY" plan-tool-call "$WORKDIR/tools-list.json" "$1" "$2" "$3"
 }
 
-# tools/call応答から識別子らしき値（tabIdentifier等）を拾う。無ければ空。
+# tools/callの最終レスポンスから識別子（tabIdentifier等）を拾う。無ければ空。
+# $1: 応答ファイル, $2: リクエストID。進捗通知中の識別子は拾わない。
 extract_identifier() {
-  python3 "$SMOKE_PY" extract-identifier "$1"
+  python3 "$SMOKE_PY" extract-identifier "$1" --request-id "$2"
 }
 
 # 直近のcurl実行が成功条件を満たすか。満たさなければ終了コード1。
@@ -233,9 +293,28 @@ check_tool_result() {
     --http-code "$LAST_HTTP_CODE"
 }
 
+# ビルド結果の判定。check_tool_result の条件に加え、構造化データ
+# （structuredContent / content.text内JSON）に success=false や
+# status=failed 等の失敗が示されていれば失敗にする。
+check_build_result() {
+  python3 "$SMOKE_PY" check-build-result "$1" \
+    --request-id "$2" \
+    --curl-exit "$LAST_CURL_EXIT" \
+    --http-code "$LAST_HTTP_CODE"
+}
+
 main() {
+  validate_auto_approve_config || return 1
   # 承認待ちが起きる前に、開始前から保留中だった要求を記録しておく。
-  capture_pending_baseline || true
+  # 自動承認時はスナップショット取得失敗（status異常終了・構造不正）を
+  # 保留0件と区別し、開始前に失敗させる。自動承認でなければ警告のみ。
+  if ! capture_pending_baseline; then
+    if [ "$AUTO_APPROVE" = "1" ]; then
+      log "approval baseline could not be captured; refusing to run with SMOKE_AUTO_APPROVE=1"
+      return 1
+    fi
+    log "WARNING: approval baseline was not captured; continuing without auto-approve"
+  fi
   log "waiting for bridge health"
   for _ in $(seq 1 30); do
     if curl -sf --max-time 2 "$BASE/health" >/dev/null 2>&1; then
@@ -288,9 +367,13 @@ main() {
 
   if [ "${SMOKE_SKIP_BUILD:-0}" != "1" ]; then
     # ワークスペースを開く（コンテナ側パスで指定し、パスマッピングを確認する）
-    local plan open_tool open_args identifier=""
-    plan="$(plan_tool_call "XcodeOpenWorkspace,OpenWorkspace,XcodeOpenProject,OpenProject" "$CONTAINER_WORKSPACE" "")" \
-      || { log "no workspace-open tool found"; return 1; }
+    local plan plan_exit open_tool open_args identifier=""
+    plan="$(plan_tool_call "XcodeOpenWorkspace,OpenWorkspace,XcodeOpenProject,OpenProject" "$CONTAINER_WORKSPACE" "")"
+    plan_exit=$?
+    if [ "$plan_exit" != "0" ]; then
+      log "no usable workspace-open tool (exact match / required arguments; see above); workspace was not opened"
+      return 1
+    fi
     open_tool="$(printf '%s' "$plan" | cut -f1)"
     open_args="$(printf '%s' "$plan" | cut -f2)"
     # XcodeOpenWorkspace の path は .xcworkspace か .xcodeproj を期待するが、
@@ -328,24 +411,33 @@ main() {
     done
     [ "$opened" = "1" ] || { log "open workspace failed after $OPEN_ATTEMPTS attempts"; return 1; }
     next_id=$((open_id + 1))
-    identifier="$(extract_identifier "$WORKDIR/open-workspace.txt")"
+    identifier="$(extract_identifier "$WORKDIR/open-workspace.txt" "$open_id")"
     log "workspace identifier: ${identifier:-<none>}"
+    if [ -z "$identifier" ]; then
+      log "no identifier found in the open-workspace final response; if the build tool requires one, it will fail before being called"
+    fi
 
     # パスマッピング確認: 応答に実パスが漏れていないこと
     if [ -n "$REAL_WORKSPACE" ] && grep -aqF "$REAL_WORKSPACE" "$WORKDIR/open-workspace.txt"; then
       log "WARNING: real path leaked in open response (path mapping reverse conversion may be incomplete)"
     fi
 
-    # ビルド
+    # ビルド。候補は完全一致のみで、GetBuildLog / BuildSettings のような
+    # ビルドを実行しないツールは選ばない。見つからない・必須識別子が
+    # 無い場合はビルド未実行として失敗させる。
     local build_tool build_args
-    plan="$(plan_tool_call "BuildProject,XcodeBuildProject,Build,XcodeBuild" "$CONTAINER_WORKSPACE" "$identifier")" \
-      || { log "no build tool found"; return 1; }
+    plan="$(plan_tool_call "BuildProject,XcodeBuildProject,Build,XcodeBuild" "$CONTAINER_WORKSPACE" "$identifier")"
+    plan_exit=$?
+    if [ "$plan_exit" != "0" ]; then
+      log "no usable build tool (exact match / required arguments; see above); build was not executed"
+      return 1
+    fi
     build_tool="$(printf '%s' "$plan" | cut -f1)"
     build_args="$(printf '%s' "$plan" | cut -f2)"
     call_tool_with_approval_retry "$session" "$next_id" "$build_tool" "$build_args" "$WORKDIR/build.txt" "$BUILD_TIMEOUT"
     log "tools/call $build_tool: HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
     tail -c 4000 "$WORKDIR/build.txt"; echo
-    if ! check_tool_result "$WORKDIR/build.txt" "$next_id"; then
+    if ! check_build_result "$WORKDIR/build.txt" "$next_id"; then
       log "build failed; fetching build log if available"
       plan="$(plan_tool_call "GetBuildLog,XcodeGetBuildLog,BuildLog" "$CONTAINER_WORKSPACE" "$identifier" || true)"
       if [ -n "$plan" ]; then
