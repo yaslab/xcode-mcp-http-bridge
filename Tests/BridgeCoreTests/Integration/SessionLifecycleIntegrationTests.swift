@@ -40,8 +40,11 @@ extension BridgeIntegrationTests {
                     group.cancelAll()
                     return first
                 }
-                await router.dropDeadSessionsIfNeeded()
-                try await waitUntil { await router.activeSessionCount == 0 }
+                // 上流死の検知が遅れる場合があるため、回収自体を繰り返しながら待つ。
+                try await waitUntil(timeoutSeconds: 10) {
+                    await router.dropDeadSessionsIfNeeded()
+                    return await router.activeSessionCount == 0
+                }
 
                 // 次の initialize が 503 にならず、新しいセッションを作れること。
                 let secondInit = await post(router, body: initBody)
@@ -120,8 +123,11 @@ extension BridgeIntegrationTests {
                     group.cancelAll()
                     return first
                 }
-                await router.dropDeadSessionsIfNeeded()
-                try await waitUntil { await router.activeSessionCount == 1 }
+                // 上流死の検知が遅れる場合があるため、回収自体を繰り返しながら待つ。
+                try await waitUntil(timeoutSeconds: 10) {
+                    await router.dropDeadSessionsIfNeeded()
+                    return await router.activeSessionCount == 1
+                }
 
                 // もう片方は通常どおり呼べる
                 let body = try await callEcho(router, sessionID: survivor)
@@ -193,7 +199,7 @@ extension BridgeIntegrationTests {
                     group.cancelAll()
                     return first
                 }
-                try await waitUntil {
+                try await waitUntil(timeoutSeconds: 10) {
                     await router.dropDeadSessionsIfNeeded()
                     return await router.activeSessionCount == 0
                 }
