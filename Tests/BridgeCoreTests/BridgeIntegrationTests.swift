@@ -395,7 +395,7 @@ struct BridgeIntegrationTests {
             sourceContinuation.yield(Data("chunk".utf8))
         }
         sourceContinuation.finish()
-        let forwarded = BridgeRouter.forward(source, limit: 2) {}
+        let forwarded = SSEForwarder.forward(source, limit: 2) {}
         // 下流が読まない間に転送が進み、上限超過でエラー終了する。
         try await Task.sleep(for: .milliseconds(500))
         var received = 0

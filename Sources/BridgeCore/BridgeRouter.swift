@@ -19,10 +19,6 @@ public actor BridgeRouter {
         var notificationStreams: Int
     }
 
-    /// SSE転送バッファの上限（チャンク数）。超過したらメッセージを
-    /// 黙って落とさず、ストリームをエラーで明示的に終了する。
-    static let streamBufferLimit = 1024
-
     private let config: BridgeConfig
     private let audit: AuditLog
     /// セッション初期化（上流接続＋初回ツール同期）全体の上限時間。
@@ -212,39 +208,12 @@ public actor BridgeRouter {
             }
             return response
         }
-        let forwarded = Self.forward(events, limit: Self.streamBufferLimit) {
+        let forwarded = SSEForwarder.forward(events, limit: SSEForwarder.bufferLimit) {
             await self.finished(sessionID: sessionID, isNotificationStream: isNotificationStream)
         }
         var copy = response
         copy.body = .stream(forwarded)
         return copy
-    }
-
-    /// SSEチャンクを上限付きバッファで転送する。
-    ///
-    /// SDKの `HTTPResponse.Body.stream` は `AsyncThrowingStream` 固定で、
-    /// 下流の読み取りに合わせた真のバックプレッシャーは組めない。
-    /// 代わりにバッファに上限を設け、超過したらメッセージを黙って
-    /// 落とさずエラーで明示的に終了する（クライアントは切断を検知できる）。
-    static func forward(_ events: AsyncThrowingStream<Data, Swift.Error>, limit: Int, onFinish: @escaping @Sendable () async -> Void) -> AsyncThrowingStream<Data, Swift.Error> {
-        let (forwarded, continuation) = AsyncThrowingStream<Data, Swift.Error>.makeStream(
-            bufferingPolicy: .bufferingOldest(limit))
-        let forwarding = Task {
-            do {
-                for try await chunk in events {
-                    if case .dropped = continuation.yield(chunk) {
-                        continuation.finish(throwing: BridgeStreamError.bufferOverflow(limit: limit))
-                        break
-                    }
-                }
-                continuation.finish()
-            } catch {
-                continuation.finish(throwing: error)
-            }
-            await onFinish()
-        }
-        continuation.onTermination = { _ in forwarding.cancel() }
-        return forwarded
     }
 
     /// ツール完了時に lastUsed を更新する。
@@ -301,18 +270,6 @@ public actor BridgeRouter {
         for active in closing {
             await audit.log(event: "session_idle_timeout", fields: ["session": active.id])
             await active.session.close(sessionID: active.id)
-        }
-    }
-}
-
-/// SSE転送バッファが上限を超えた。ストリームはエラーで終了する。
-enum BridgeStreamError: Error, CustomStringConvertible {
-    case bufferOverflow(limit: Int)
-
-    var description: String {
-        switch self {
-        case .bufferOverflow(let limit):
-            return "SSE転送バッファが上限（\(limit)チャンク）を超えたためストリームを終了しました"
         }
     }
 }
