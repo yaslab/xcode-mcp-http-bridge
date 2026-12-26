@@ -31,6 +31,11 @@ REAL_WORKSPACE="${SMOKE_REAL_WORKSPACE:-}"
 BUILD_TIMEOUT="${SMOKE_BUILD_TIMEOUT:-1200}"
 # 承認待ち時のツール呼び出しの最大試行回数（初回を含む）。
 APPROVAL_ATTEMPTS="${SMOKE_APPROVAL_ATTEMPTS:-5}"
+# ワークスペースを開く試行回数（初回を含む）とリトライ間隔（秒）。
+# ディレクトリを開くと実行先解決で30秒タイムアウトすることがあり、
+# その場合だけリトライする（下記 main のコメント参照）。
+OPEN_ATTEMPTS="${SMOKE_OPEN_ATTEMPTS:-4}"
+OPEN_RETRY_DELAY="${SMOKE_OPEN_RETRY_DELAY:-15}"
 AUTO_APPROVE="${SMOKE_AUTO_APPROVE:-0}"
 AGENT_NAME="${SMOKE_AGENT_NAME:-xcode-mcp-http-bridge}"
 AGENT_PATH="${SMOKE_AGENT_PATH:-}"
@@ -288,29 +293,41 @@ main() {
       || { log "no workspace-open tool found"; return 1; }
     open_tool="$(printf '%s' "$plan" | cut -f1)"
     open_args="$(printf '%s' "$plan" | cut -f2)"
-    # XcodeOpenWorkspace の path は .xcworkspace か .xcodeproj を期待する。
-    # ディレクトリや Package.swift を開けるかは承認後に判明するため、
-    # 承認リトライを通したうえで、開けなかった場合はエラー内容を
-    # ログに残して失敗させる（check_tool_result が isError 本文を出す）。
-    call_tool_with_approval_retry "$session" 4 "$open_tool" "$open_args" "$WORKDIR/open-workspace.txt" 300
-    log "tools/call $open_tool: HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
-    cat "$WORKDIR/open-workspace.txt"; echo
-    if ! check_tool_result "$WORKDIR/open-workspace.txt" 4; then
-      if is_approval_pending "$WORKDIR/open-workspace.txt"; then
+    # XcodeOpenWorkspace の path は .xcworkspace か .xcodeproj を期待するが、
+    # Swiftパッケージのディレクトリも認識される。ただし実行先解決
+    # （hasResolvedInitialRunDestination）で30秒タイムアウトして isError に
+    # なることがある（2026-12-26のActions実行）。Xcode側の状態が進めば
+    # 開ける可能性があるため、タイムアウト系エラーのときだけ数回リトライする。
+    # Package.swift の直接指定は「Files of type 'Swift Source' cannot be
+    # opened outside of a workspace」で開けないことが分かっているため行わない。
+    # リトライでも開けない場合は、サンプル用の .xcworkspace / .xcodeproj を
+    # リポジトリに用意して開く形を検討すること（ビルド対象が変わるため未導入）。
+    local open_attempt open_id open_kind opened=0 next_id
+    for open_attempt in $(seq 1 "$OPEN_ATTEMPTS"); do
+      open_id=$((3 + open_attempt))
+      call_tool_with_approval_retry "$session" "$open_id" "$open_tool" "$open_args" "$WORKDIR/open-workspace.txt" 300
+      log "tools/call $open_tool (attempt $open_attempt/$OPEN_ATTEMPTS): HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
+      cat "$WORKDIR/open-workspace.txt"; echo
+      cp "$WORKDIR/open-workspace.txt" "$WORKDIR/open-workspace-attempt$open_attempt.txt"
+      if check_tool_result "$WORKDIR/open-workspace.txt" "$open_id"; then
+        opened=1
+        break
+      fi
+      open_kind="$(python3 "$SMOKE_PY" error-kind "$WORKDIR/open-workspace.txt" --request-id "$open_id")"
+      if [ "$open_kind" = "approval" ]; then
         log "open workspace failed: approval still pending after retries (see error above)"
         return 1
       fi
-      # ディレクトリで開けなければ Package.swift を直接開く。
-      # 最初の失敗応答は上書きせず残す。
-      cp "$WORKDIR/open-workspace.txt" "$WORKDIR/open-workspace-directory.txt"
-      log "retrying open with $CONTAINER_WORKSPACE/Package.swift"
-      plan="$(plan_tool_call "XcodeOpenWorkspace,OpenWorkspace,XcodeOpenProject,OpenProject" "$CONTAINER_WORKSPACE/Package.swift" "")" || return 1
-      open_args="$(printf '%s' "$plan" | cut -f2)"
-      call_tool_with_approval_retry "$session" 5 "$open_tool" "$open_args" "$WORKDIR/open-workspace.txt" 300
-      log "tools/call $open_tool (Package.swift): HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
-      cat "$WORKDIR/open-workspace.txt"; echo
-      check_tool_result "$WORKDIR/open-workspace.txt" 5 || { log "open workspace failed for both directory and Package.swift (errors above; directory response in open-workspace-directory.txt)"; return 1; }
-    fi
+      if [ "$open_kind" = "timeout" ] && [ "$open_attempt" -lt "$OPEN_ATTEMPTS" ]; then
+        log "open workspace timed out resolving the run destination; retrying in ${OPEN_RETRY_DELAY}s"
+        sleep "$OPEN_RETRY_DELAY"
+        continue
+      fi
+      log "open workspace failed (error kind: $open_kind; attempt responses in open-workspace-attempt*.txt)"
+      return 1
+    done
+    [ "$opened" = "1" ] || { log "open workspace failed after $OPEN_ATTEMPTS attempts"; return 1; }
+    next_id=$((open_id + 1))
     identifier="$(extract_identifier "$WORKDIR/open-workspace.txt")"
     log "workspace identifier: ${identifier:-<none>}"
 
@@ -325,14 +342,14 @@ main() {
       || { log "no build tool found"; return 1; }
     build_tool="$(printf '%s' "$plan" | cut -f1)"
     build_args="$(printf '%s' "$plan" | cut -f2)"
-    call_tool_with_approval_retry "$session" 6 "$build_tool" "$build_args" "$WORKDIR/build.txt" "$BUILD_TIMEOUT"
+    call_tool_with_approval_retry "$session" "$next_id" "$build_tool" "$build_args" "$WORKDIR/build.txt" "$BUILD_TIMEOUT"
     log "tools/call $build_tool: HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
     tail -c 4000 "$WORKDIR/build.txt"; echo
-    if ! check_tool_result "$WORKDIR/build.txt" 6; then
+    if ! check_tool_result "$WORKDIR/build.txt" "$next_id"; then
       log "build failed; fetching build log if available"
       plan="$(plan_tool_call "GetBuildLog,XcodeGetBuildLog,BuildLog" "$CONTAINER_WORKSPACE" "$identifier" || true)"
       if [ -n "$plan" ]; then
-        call_tool_with_approval_retry "$session" 7 "$(printf '%s' "$plan" | cut -f1)" "$(printf '%s' "$plan" | cut -f2)" "$WORKDIR/build-log.txt" 300
+        call_tool_with_approval_retry "$session" $((next_id + 1)) "$(printf '%s' "$plan" | cut -f1)" "$(printf '%s' "$plan" | cut -f2)" "$WORKDIR/build-log.txt" 300
         log "build log: HTTP $LAST_HTTP_CODE (curl exit $LAST_CURL_EXIT)"
         tail -c 8000 "$WORKDIR/build-log.txt"; echo
       fi

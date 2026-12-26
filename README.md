@@ -166,6 +166,13 @@ Xcode実機（mcpbridge）との接続はmacOS上で別途確認が要る。
 python3 -m unittest discover -s scripts/smoke
 ```
 
+スモーク実行時の承認待ちは既定では自動承認しない。`SMOKE_AUTO_APPROVE=1` を付けた
+場合だけ、テスト開始前からあった要求を除き、対象エージェント
+（`SMOKE_AGENT_NAME`、パスは `SMOKE_REAL_WORKSPACE` 配下か `SMOKE_AGENT_PATH` と
+一致）と対象フォルダ（`SMOKE_REAL_WORKSPACE` を含む `subtreeRoot`）と確認できた
+要求だけを `--for-24-hours` で承認する。ワークスペースを開く際の実行先解決
+タイムアウトは `SMOKE_OPEN_ATTEMPTS`（既定4）回までリトライする。
+
 ## Mac実機確認・常駐・署名
 
 - 実機確認手順: [docs/mac-verification.md](docs/mac-verification.md)

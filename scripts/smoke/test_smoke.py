@@ -141,6 +141,43 @@ class CheckResultTest(unittest.TestCase):
         self.assertNotEqual(self.reasons(""), [])
 
 
+class ErrorKindTest(unittest.TestCase):
+    def kind(self, text, request_id=4):
+        return smoke.error_kind(text, request_id)
+
+    def test_none_on_success(self):
+        self.assertEqual(self.kind(OK_RESULT), "none")
+
+    def test_approval(self):
+        text = (
+            'data: {"jsonrpc":"2.0","id":4,"result":{"isError":true,"content":'
+            '[{"type":"text","text":"Xcode is waiting for the user to approve '
+            'this request; approve it, then retry."}]}}\n'
+        )
+        self.assertEqual(self.kind(text), "approval")
+
+    def test_run_destination_timeout(self):
+        # 2026-12-26のActions実行で実際に返った形。
+        text = (
+            'data: {"jsonrpc":"2.0","id":4,"result":{"isError":true,"content":'
+            '[{"type":"text","text":"{\\"data\\":\\"The operation timed out '
+            'waiting for hasResolvedInitialRunDestination for /repo after '
+            '30.0s.\\",\\"type\\":\\"error\\"}"}]}}\n'
+        )
+        self.assertEqual(self.kind(text), "timeout")
+
+    def test_other_error(self):
+        text = (
+            'data: {"jsonrpc":"2.0","id":4,"result":{"isError":true,"content":'
+            "[{\"type\":\"text\",\"text\":\"Files of type 'Swift Source' cannot be "
+            'opened outside of a workspace"}]}}\n'
+        )
+        self.assertEqual(self.kind(text), "other")
+
+    def test_no_final_response_is_other(self):
+        self.assertEqual(self.kind(PROGRESS), "other")
+
+
 REAL_WORKSPACE = "/Users/runner/work/xcode-mcp-http-bridge/xcode-mcp-http-bridge"
 AGENT_PATH = REAL_WORKSPACE + "/.build/out/Products/Release/xcode-mcp-http-bridge"
 

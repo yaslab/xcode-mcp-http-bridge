@@ -79,7 +79,7 @@ jobs:
           cat "$RUNNER_TEMP/smoke/audit.log" || true
           echo "=== smoke artifacts ==="
           ls -la "$RUNNER_TEMP/smoke" || true
-          for f in init-body.txt tools-list.txt tools-call.txt open-workspace.txt build.txt build-log.txt; do
+          for f in init-body.txt tools-list.txt tools-call.txt open-workspace.txt open-workspace-attempt*.txt build.txt build-log.txt pending-baseline.txt mcp-server-status.json; do
             echo "--- $f ---"
             cat "$RUNNER_TEMP/smoke/$f" 2>/dev/null || true
           done

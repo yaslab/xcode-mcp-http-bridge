@@ -20,6 +20,8 @@
                                       isErrorでない）を満たさなければ終了コード1
   pending-ids                         stdinの mcp-server status JSON から
                                       保留中の承認idを1行1件で出す（開始前スナップショット用）
+  error-kind FILE --request-id ID     最終レスポンスのエラー種別を出す
+                                      （none / approval / timeout / other）
   approvable --baseline FILE --agent-name NAME [--agent-path PATH]
              --real-workspace PATH
                                       stdinの status JSON から、このスモークが
@@ -132,6 +134,54 @@ def check_result(text, request_id, curl_exit, http_code, expected_http=200):
     elif result.get("isError"):
         reasons.append(f"tool returned isError: {json.dumps(result)[:800]}")
     return reasons
+
+
+APPROVAL_PHRASE = "waiting for the user to approve this request"
+TIMEOUT_PHRASES = (
+    "hasResolvedInitialRunDestination",
+    "operation timed out",
+    "timed out waiting",
+)
+
+
+def error_kind(text, request_id):
+    """最終レスポンスのエラー種別: none / approval / timeout / other。
+
+    ワークスペースを開く際、Swiftパッケージのディレクトリは認識されるが
+    実行先解決（hasResolvedInitialRunDestination）で30秒タイムアウトする
+    ことがある（2026-12-26のActions実行）。その場合はリトライで開ける
+    可能性があるため、他のエラーと区別する。
+    """
+    payloads, _errors = parse_payloads(text)
+    response = final_response(payloads, request_id)
+    if response is None:
+        return "other"
+    if "error" in response:
+        return "other"
+    result = response.get("result")
+    if not isinstance(result, dict) or not result.get("isError"):
+        return "none"
+    content = result.get("content")
+    texts = []
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                texts.append(item["text"])
+    body = "\n".join(texts) or json.dumps(result)
+    if APPROVAL_PHRASE in body:
+        return "approval"
+    if any(phrase in body for phrase in TIMEOUT_PHRASES):
+        return "timeout"
+    return "other"
+
+
+def cmd_error_kind(args):
+    positional, options = _parse_options(args, ["--request-id"])
+    if positional is None or len(positional) != 1 or not options["--request-id"]:
+        print("usage: error-kind FILE --request-id ID", file=sys.stderr)
+        return 2
+    print(error_kind(read_text(positional[0]), options["--request-id"]))
+    return 0
 
 
 def _parse_options(args, known):
@@ -472,6 +522,8 @@ def main(argv):
         return cmd_extract_identifier(*args)
     if command == "check-result":
         return cmd_check_result(args)
+    if command == "error-kind":
+        return cmd_error_kind(args)
     if command == "pending-ids" and not args:
         return cmd_pending_ids()
     if command == "approvable":
