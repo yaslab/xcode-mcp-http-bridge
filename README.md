@@ -40,6 +40,26 @@ swift build -c release
 
 エンドポイントは `http://127.0.0.1:8765/mcp`。MCPクライアントには Streamable HTTP のURLとして登録する。
 
+## Claude Codeからの接続
+
+ブリッジを起動した状態で、Claude Code側にHTTP MCPとして登録する。
+
+```sh
+claude mcp add --transport http xcode http://127.0.0.1:8765/mcp
+```
+
+これでClaude CodeからXcodeのツール（ワークスペースを開く、ビルド等）が使える。
+
+初回接続時にはエージェント（ブリッジ）許可の保留リクエストが出る。
+`xcrun mcp-server status` でリクエストIDを確認し、承認する。
+
+```sh
+sudo xcrun mcp-server approve <REQUEST_ID> --always
+```
+
+Mac実機での準備（ヘッドレスモード有効化、署名、設定ファイル作成、起動）から
+接続確認までの手順は [docs/mac-verification.md](docs/mac-verification.md) を参照。
+
 ## 設定例
 
 ```json
