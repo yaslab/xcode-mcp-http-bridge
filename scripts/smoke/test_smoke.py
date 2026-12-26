@@ -502,10 +502,35 @@ class ApprovableRequestsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             smoke.pending_ids({"enabled": True})
         with self.assertRaises(ValueError):
-            smoke.pending_ids({"permission": {"pendingAgentApprovals": []}})
+            smoke.pending_ids({"permission": None})
 
     def test_valid_empty_status_is_zero_pending(self):
         self.assertEqual(smoke.pending_ids(status()), [])
+
+    def test_status_without_pending_keys_is_zero_pending(self):
+        # 保留要求が無いときの実形式。pending キー自体が現れない。
+        data = {
+            "openWorkspaces": [],
+            "permission": {
+                "enabled": True,
+                "permittedFolders": [
+                    {"id": "P-1", "subtreeRoot": REAL_WORKSPACE, "expiration": 819974916.0}
+                ],
+                "unsafeAlwaysAllowAllAgents": False,
+            },
+            "running": False,
+        }
+        self.assertEqual(smoke.pending_ids(data), [])
+        approved, skipped = approvable(data)
+        self.assertEqual(approved, [])
+        self.assertEqual(skipped, [])
+
+    def test_status_with_non_list_pending_key_is_invalid(self):
+        for key in ("pendingAgentApprovals", "pendingFolderApprovals"):
+            data = status()
+            data["permission"][key] = {"id": "A-1"}
+            with self.assertRaises(ValueError, msg=key):
+                smoke.pending_ids(data)
 
     def test_unknown_shape_is_not_approved(self):
         # 旧実装は pending/request 系キー配下のUUIDを拾っていたが、今は拾わない。

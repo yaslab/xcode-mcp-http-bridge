@@ -541,8 +541,10 @@ def validate_status(data):
     """mcp-server status JSON の構造を検証し、不正なら理由を返す（正常なら None）。
 
     error だけのJSONや permission の無いJSONを「保留0件」と誤認しないため、
-    permission オブジェクトと既知の2配列（各要素は id / status を持つ
-    オブジェクト）が揃っていることまで確認する。
+    permission オブジェクトがあることを確認する。保留要求が無いときは
+    pendingAgentApprovals / pendingFolderApprovals キー自体が現れない
+    （2026-12-26のActions実行で確認）ので、無ければ空リストとして扱い、
+    ある場合はリストであることと各要素の id / status を検証する。
     """
     if not isinstance(data, dict):
         return "status JSON is not an object"
@@ -552,9 +554,11 @@ def validate_status(data):
             return f"status JSON contains an error and no permission object: {data['error']!r}"
         return "status JSON has no permission object"
     for key in ("pendingAgentApprovals", "pendingFolderApprovals"):
-        items = permission.get(key)
+        if key not in permission:
+            continue
+        items = permission[key]
         if not isinstance(items, list):
-            return f"status JSON permission.{key} is missing or not a list"
+            return f"status JSON permission.{key} is not a list"
         for item in items:
             if not isinstance(item, dict):
                 return f"status JSON permission.{key} contains a non-object item"
