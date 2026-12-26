@@ -157,7 +157,8 @@ swift test
 
 統合テストはモックstdio MCPサーバーを上流にして、HTTP側の initialize → tools/list → tools/call、
 パスマッピングの往復、複数セッションの同時接続と上限超過時の拒否、上流死亡時の解放、Origin検証を確認する。
-Xcode実機（mcpbridge）との接続はmacOS上で別途確認が要る。
+Xcode実機（mcpbridge）との接続は、GitHub Actions上のスモークテストで確認済み（下記）。
+自分のMacでの確認は [docs/mac-verification.md](docs/mac-verification.md) の手順で行う。
 
 スモークテスト（`scripts/xcode-mcp-smoke.sh`）のPython部分は `scripts/smoke/smoke.py` に
 分離してあり、単体テストはLinuxでも実行できる。
@@ -185,6 +186,13 @@ python3 -m unittest discover -s scripts/smoke
   （パスマッピング経由）。重いため手動実行（workflow_dispatch）のみ。
   結果はActionsのログで、ツール名一覧と失敗時の `mcp-server status`・
   ブリッジ／監査ログを確認する。
+  2026-12-26にActions（xcode-27イメージ、Xcode 27.3）で成功を確認した:
+  ヘッドレス有効化、initialize、tools/list（51ツール）、`XcodeListWorkspaces`、
+  `XcodeOpenWorkspace`（承認待ち→エージェント・フォルダ承認
+  `--for-24-hours`→リトライで承認通過。実行先解決の30秒タイムアウトが2回、
+  3回目で開けてidentifier取得）、`BuildProject` 成功（約2分半）。
+  パスマッピング（`/workspaces/...` → 実パス）も実地で動作した。
+  確認範囲はActions上のXcode 27.3であり、自分のMacでの動作は未確認。
 
 ## 未検証事項
 
@@ -192,6 +200,8 @@ python3 -m unittest discover -s scripts/smoke
 - Podman Desktop実機で、コンテナから `host.containers.internal` 経由で到達できるか。
 - 長時間ツール（ビルド・テスト）のキャンセルの中継（進捗通知は中継実装済みで、モック相手にテスト済み。実Xcode相手は未確認）。
 - ツール定義・結果の素通し精度（`outputSchema` と `structuredContent` の不整合など）。
+- launchd常駐時の終了挙動。
+- 自分のMacでの動作全般（確認済みなのはActions上のXcode 27.3のみ）。
 
 ## 開発
 

@@ -1,7 +1,9 @@
 # Mac実機確認手順
 
 Xcode実機（ヘッドレスモード）と接続して、ブリッジが実際に動くかを確認する手順。
-Linux上ではモック相手のテストまでしか確認できていないため、ここが最初の実機検証になる。
+GitHub Actions（xcode-27イメージ、Xcode 27.3）上では、ヘッドレス有効化から
+initialize → tools/list → ワークスペースを開いてビルドまで成功を確認済み
+（2026-12-26）。ここでは自分のMacで、署名・恒常許可（`--always`）を含めて確認する。
 
 プレースホルダ:
 
@@ -184,6 +186,7 @@ pgrep -fl mcpbridge
 |---|---|
 | initialize が502 | 監査ログの `session_start_failed` と `upstream_stderr` を見る。`xcrun --find mcpbridge` と `xcode-select -p` を再確認 |
 | initialize が返らない | ヘッドレス許可待ちの可能性。`xcrun mcp-server status --format json` で保留リクエストを確認し承認する。ブリッジ側は60秒でタイムアウトする |
+| ワークスペースを開くのが30秒でタイムアウトする | 実行先（run destination）解決待ちのタイムアウト。Actions上の確認では2回失敗し3回目で開けたため、そのままリトライする |
 | 2つ目の initialize が503 | 前のセッションが残っている。DELETEで閉じるか、アイドルタイムアウト（既定600秒）を待つ。上流が落ちていれば自動で解放される |
 | tools/list が空 | Xcode側でMCPが有効か、`allow-folder` の範囲にプロジェクトが入っているか確認 |
 | `--always` が拒否される | 署名を確認: `codesign -dv .build/release/xcode-mcp-http-bridge` の `TeamIdentifier` と `Authority`。未署名・ad-hoc署名では恒常許可は取れない |
@@ -198,8 +201,10 @@ pgrep -fl mcpbridge
 ## 8. 確認結果の記録
 
 確認できたら、次を docs/design.md の未検証事項から消し込む。
+なお、1つ目はActions上のXcode 27.3では確認済み（2026-12-26）で、
+ここでは自分のMacで通ることを確認する。
 
-- [ ] ヘッドレスモードで initialize → tools/list → tools/call が通る
+- [ ] ヘッドレスモードで initialize → tools/list → tools/call が通る（自分のMac）
 - [ ] 署名のみ（公証なし）で `approve --always` が通る
 - [ ] ツール定義・結果の素通し精度（`outputSchema` / `structuredContent`）
 - [ ] 長時間ビルドの進捗通知とキャンセル
