@@ -13,7 +13,7 @@ jobs:
     # macOS 15以降がSDK要件。Xcode同梱のSwiftを使う。
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Swift version
         run: swift --version
