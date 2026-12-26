@@ -21,6 +21,10 @@ public actor BridgeRouter {
     private let originValidator: BridgeOriginValidator
     private var registry = SessionRegistry<BridgeSession>()
     private var reaperTask: Task<Void, Never>?
+    /// 初期化中タスクのハンドル。shutdown 時のキャンセルと完了待ちに使う。
+    /// セッション枠の消費数（registry 側）とは別に保持する。
+    private var startingTasks: [UUID: Task<MCP.HTTPResponse, Never>] = [:]
+    private var shutdownTask: Task<Void, Never>?
 
     public init(config: BridgeConfig, audit: AuditLog, initializationTimeout: Duration = .seconds(60), now: @escaping @Sendable () -> Date = { Date() }) {
         self.config = config
@@ -44,15 +48,29 @@ public actor BridgeRouter {
     }
 
     public func shutdown() async {
-        // 初期化中の initialize をキャンセルし、完了まで待つ。
+        // 複数回呼ばれても同じ shutdown の完了を待つ。
+        if let shutdownTask {
+            await shutdownTask.value
+            return
+        }
+        let task = Task { await self.performShutdown() }
+        shutdownTask = task
+        await task.value
+    }
+
+    private func performShutdown() async {
+        // 初期化中の initialize をキャンセルし、タスクハンドルで完了まで待つ。
         // 待たないと shutdown 完了後にセッションが登録されて残る。
         // 初期化自体にもタイムアウトがあるため、待ちは有界。
-        for cancel in registry.beginShutdown() {
-            cancel()
-        }
+        // 予約からタスク登録までは await がないため、ここで取りこぼさない。
+        registry.beginShutdown()
+        let starting = Array(startingTasks.values)
         reaperTask?.cancel()
-        while registry.startingCount > 0 {
-            try? await Task.sleep(for: .milliseconds(10))
+        for task in starting {
+            task.cancel()
+        }
+        for task in starting {
+            _ = await task.value
         }
         let closing = registry.drainSessions()
         // 上流が SIGTERM に応じないと1セッション約5秒かかるため並列に閉じる。
@@ -110,7 +128,8 @@ public actor BridgeRouter {
         if let rejection = ContentTypeValidator().validate(request, context: context) {
             return rejection
         }
-        switch registry.reserve(maxSessions: config.maxSessions) {
+        let taskID = UUID()
+        switch registry.reserve(id: taskID, maxSessions: config.maxSessions) {
         case .shuttingDown:
             return .error(statusCode: 503, .internalError("Bridge is shutting down"))
         case .limitReached:
@@ -121,19 +140,19 @@ public actor BridgeRouter {
             break
         }
 
-        // 予約からキャンセル手段の紐付けまでは await がないため、
+        // 予約からタスクハンドルの登録までは await がないため、
         // shutdown が初期化タスクを取りこぼすことはない。
-        let taskID = UUID()
-        let task = Task { await self.initializeSession(request) }
-        registry.attachStartingCancellation(id: taskID) { task.cancel() }
+        let task = Task { await self.initializeSession(request, taskID: taskID) }
+        startingTasks[taskID] = task
         let response = await task.value
+        startingTasks.removeValue(forKey: taskID)
         registry.finishStarting(id: taskID)
         return response
     }
 
     /// initialize 1件分の処理。shutdown からキャンセルされるため、
     /// 登録の直前など await の後では必ず shuttingDown を再確認する。
-    private func initializeSession(_ request: MCP.HTTPRequest) async -> MCP.HTTPResponse {
+    private func initializeSession(_ request: MCP.HTTPRequest, taskID: UUID) async -> MCP.HTTPResponse {
         let session: BridgeSession
         do {
             session = try await BridgeSession.start(config: config, audit: audit, initializationTimeout: initializationTimeout)
@@ -159,7 +178,7 @@ public actor BridgeRouter {
         }
         // await の間に shutdown が始まっていたら登録しない（register が判定する）。
         // ここから登録までは await がないため、shutdown と競合しない。
-        guard !Task.isCancelled, registry.register(id: id, session: session, now: now()) else {
+        guard !Task.isCancelled, registry.register(id: id, session: session, now: now(), startingID: taskID) else {
             await session.close()
             return .error(statusCode: 503, .internalError("Bridge is shutting down"))
         }

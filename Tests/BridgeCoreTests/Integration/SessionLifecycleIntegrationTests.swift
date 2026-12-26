@@ -75,6 +75,28 @@ extension BridgeIntegrationTests {
                 #expect(reopened != second)
             }
         }
+        @Test func concurrentInitializeRespectsLimit() async throws {
+            let router = try makeRouter(maxSessions: 2)
+            try await withStartedRouter(router) {
+                // 4件同時に initialize しても成功は上限の2件まで。
+                let responses = await withTaskGroup(of: MCP.HTTPResponse.self) { group in
+                    for _ in 0..<4 {
+                        group.addTask { await self.post(router, body: Self.initializeBody) }
+                    }
+                    var collected: [MCP.HTTPResponse] = []
+                    for await response in group {
+                        collected.append(response)
+                    }
+                    return collected
+                }
+                #expect(responses.map(\.statusCode).sorted() == [200, 200, 503, 503])
+                let sessionIDs = responses.compactMap { $0.headers[HTTPHeaderName.sessionID] }
+                #expect(sessionIDs.count == 2)
+                #expect(Set(sessionIDs).count == 2)
+                let count = await router.activeSessionCount
+                #expect(count == 2)
+            }
+        }
         @Test func upstreamDeathDoesNotAffectOtherSession() async throws {
             let router = try makeRouter(maxSessions: 2)
             try await withStartedRouter(router) {

@@ -35,46 +35,48 @@ struct SessionRegistry<Session: Sendable> {
     }
 
     private var sessions: [String: Entry] = [:]
-    /// initialize 処理中（上流起動中）の数。上限判定に含める。
-    private var starting = 0
-    /// initialize 処理中タスクのキャンセル手段。shutdown 時にルーターが実行する。
-    private var startingCancellations: [UUID: @Sendable () -> Void] = [:]
+    /// initialize 予約で確保中のセッション枠。登録への遷移で解放される。
+    /// shutdown の完了待ち対象（初期化タスク）はルーター側で別に保持し、
+    /// 枠の消費数とは区別する（登録後もタスク完了までは待つが、
+    /// 枠は登録済みセッションとして1つだけ数える）。
+    private var startingSlotIDs: Set<UUID> = []
     /// shutdown 開始後は新規 initialize を受け付けない。
     private(set) var isShuttingDown = false
 
     var count: Int { sessions.count }
-    var startingCount: Int { starting }
+    /// 予約中の枠数。
+    var startingSlotCount: Int { startingSlotIDs.count }
+    /// 上限判定に使う消費枠数（登録済み＋予約中）。二重計上しない。
+    var occupiedCount: Int { sessions.count + startingSlotIDs.count }
 
     func entry(id: String) -> Entry? { sessions[id] }
 
     // MARK: - initialize の予約と登録
 
-    /// セッション枠を1つ予約する。登録済みと初期化中の合計が
+    /// セッション枠を1つ予約する。登録済みと予約中の合計が
     /// `maxSessions` に達していれば予約しない。
-    mutating func reserve(maxSessions: Int) -> Reservation {
+    mutating func reserve(id: UUID, maxSessions: Int) -> Reservation {
         if isShuttingDown { return .shuttingDown }
-        guard sessions.count + starting < maxSessions else { return .limitReached }
-        starting += 1
+        guard occupiedCount < maxSessions else { return .limitReached }
+        startingSlotIDs.insert(id)
         return .reserved
     }
 
-    /// 予約した initialize タスクのキャンセル手段を紐付ける。
-    /// 予約からここまでは await なしで呼ぶこと（shutdown と競合させないため）。
-    mutating func attachStartingCancellation(id: UUID, cancel: @escaping @Sendable () -> Void) {
-        startingCancellations[id] = cancel
-    }
-
-    /// initialize の完了（成功・失敗とも）で予約を解放する。
+    /// initialize タスクの完了で、残っていれば予約枠を解放する。
+    /// 登録済みの場合は遷移時に解放済みのため何もしない（冪等）。
+    /// 他の予約の枠を解放することはない。
     mutating func finishStarting(id: UUID) {
-        startingCancellations.removeValue(forKey: id)
-        starting = max(0, starting - 1)
+        startingSlotIDs.remove(id)
     }
 
-    /// 初期化済みセッションを登録する。initialize リクエスト自体が
-    /// 処理中のため activeRequests は1から始まる。
-    /// shutdown 開始後は登録せず false を返す（呼び出し側がセッションを閉じる）。
-    mutating func register(id: String, session: Session, now: Date) -> Bool {
-        guard !isShuttingDown else { return false }
+    /// 予約から登録へ同期的に遷移する。予約枠の解放とセッション登録を
+    /// 1操作で行うため、登録直後に二重計上される期間がない。
+    /// initialize リクエスト自体が処理中のため activeRequests は1から始まる。
+    /// shutdown 開始後やID重複では登録せず false を返す
+    /// （呼び出し側がセッションを閉じる）。その場合も予約枠は解放される。
+    mutating func register(id: String, session: Session, now: Date, startingID: UUID) -> Bool {
+        startingSlotIDs.remove(startingID)
+        guard !isShuttingDown, sessions[id] == nil else { return false }
         sessions[id] = Entry(id: id, session: session, lastUsed: now, activeRequests: 1, notificationStreams: 0)
         return true
     }
@@ -155,11 +157,14 @@ struct SessionRegistry<Session: Sendable> {
 
     // MARK: - shutdown
 
-    /// shutdown を開始し、初期化中タスクのキャンセル手段を返す（実行は呼び出し側）。
-    /// 以後の予約・登録は拒否される。初期化中の完了待ちは `startingCount` で行う。
-    mutating func beginShutdown() -> [@Sendable () -> Void] {
+    /// shutdown を開始する。以後の予約・登録は拒否される。
+    /// 初期化中タスクのキャンセルと完了待ちは、タスクハンドルを
+    /// 保持するルーター側で行う。新たに開始した場合に true を返す。
+    @discardableResult
+    mutating func beginShutdown() -> Bool {
+        guard !isShuttingDown else { return false }
         isShuttingDown = true
-        return Array(startingCancellations.values)
+        return true
     }
 
     /// 登録済みセッションをすべて取り除いて返す（close は呼び出し側）。
