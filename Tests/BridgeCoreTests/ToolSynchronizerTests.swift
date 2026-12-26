@@ -404,6 +404,41 @@ struct ToolSynchronizerTests {
         #expect(registry.tools == (await synchronizer.registeredToolsSnapshot))
     }
 
+    @Test func transientErrorOnSyncSchedulesResync() async throws {
+        // list_changed 後の取得が一時的なエラーで失敗しても、次の通知を
+        // 待たずに再同期して最新の一覧へ収束する。
+        let fetch = FakeFetch()
+        let registry = FakeToolRegistry()
+        let synchronizer = makeSynchronizer(fetch: fetch, registry: registry)
+        fetch.enqueue([tool("old_tool")])
+        fetch.enqueueError(TransientFetchError())
+        fetch.enqueue([tool("new_tool")])
+
+        try await synchronizer.sync()
+        await #expect(throws: TransientFetchError.self) {
+            try await synchronizer.sync()
+        }
+
+        try await waitUntil("再同期で new_tool に置き換わる") {
+            await synchronizer.registeredToolsSnapshot.keys.sorted() == ["new_tool"]
+        }
+        #expect(fetch.callCount == 3)
+        #expect(registry.tools == (await synchronizer.registeredToolsSnapshot))
+    }
+
+    @Test func nonRetryableErrorOnSyncDoesNotScheduleResync() async throws {
+        let fetch = FakeFetch()
+        let synchronizer = makeSynchronizer(fetch: fetch, registry: FakeToolRegistry())
+        fetch.enqueueError(ToolSyncError.repeatedCursor("same"))
+        fetch.enqueue([tool("should_not_fetch")])
+
+        await #expect(throws: ToolSyncError.self) {
+            try await synchronizer.sync()
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(fetch.callCount == 1)
+    }
+
     @Test func resyncThreeTransientFailuresRecordAuditLog() async throws {
         // 再同期が3回連続で通常エラーになったら、理由・試行回数・
         // エラーを監査ログへ残して終了し、それ以上取得しない。

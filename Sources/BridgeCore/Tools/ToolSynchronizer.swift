@@ -95,7 +95,8 @@ private final class GenerationBox: Sendable {
 ///
 /// 再同期の再試行方針: タイムアウトと一時的な上流エラーは最大3試行
 /// まで再試行する。cursorの繰り返しとページ数超過は再試行しても
-/// 直らないため記録して終了する。shutdown時は再試行しない。再同期中に
+/// 直らないため記録して終了する。一時的な上流エラーの後は、すぐ
+/// 同じ失敗を繰り返さないよう短く待ってから試行する。shutdown時は再試行しない。再同期中に
 /// 外部から同期が要求された場合は、その外部同期へ委ねて終了する。
 /// 成功以外の終了はすべて `tools_resync_failed` に理由・試行回数・
 /// エラーを記録する。
@@ -116,6 +117,8 @@ actor ToolSynchronizer {
     private let audit: AuditLog
     /// tools/list 同期全体の上限時間。初回は初期化全体の残り時間で短縮される。
     private let toolSyncTimeout: Duration
+    /// 一時的な上流エラーの後、次の再同期を試行するまでの待ち時間。
+    private let resyncRetryDelay: Duration
     private var registrations: [String: ToolRegistrationHandle] = [:]
     private var registeredTools: [String: Tool] = [:]
     /// 同期の同時実行抑制・再実行・待機者通知と絶対deadlineの管理。
@@ -157,16 +160,18 @@ actor ToolSynchronizer {
         self.toolFilter = toolFilter
         self.audit = audit
         self.toolSyncTimeout = toolSyncTimeout
+        self.resyncRetryDelay = Self.defaultResyncRetryDelay
     }
 
     /// テスト用: 取得と登録先を差し替える。
-    init(fetchTools: @escaping FetchTools, addTool: @escaping AddTool, toolFilter: ToolFilter = ToolFilter(), audit: AuditLog, toolSyncTimeout: Duration) {
+    init(fetchTools: @escaping FetchTools, addTool: @escaping AddTool, toolFilter: ToolFilter = ToolFilter(), audit: AuditLog, toolSyncTimeout: Duration, resyncRetryDelay: Duration = .milliseconds(20)) {
         self.fetchTools = fetchTools
         self.addTool = addTool
         self.upstream = nil
         self.toolFilter = toolFilter
         self.audit = audit
         self.toolSyncTimeout = toolSyncTimeout
+        self.resyncRetryDelay = resyncRetryDelay
     }
 
     /// 上流の tools/list を全ページ取得し、HTTP側の登録を同期する。
@@ -253,7 +258,7 @@ actor ToolSynchronizer {
         do {
             tools = try await fetchTools(timeout)
         } catch {
-            scheduleResyncIfInterrupted(generation: generation, error: error)
+            scheduleResyncIfNeeded(generation: generation, error: error)
             throw error
         }
         try await apply(tools: tools, generation: generation, deadline: deadline)
@@ -300,7 +305,7 @@ actor ToolSynchronizer {
             }
             releaseApplyLock()
         } catch {
-            scheduleResyncIfInterrupted(generation: generation, error: error)
+            scheduleResyncIfNeeded(generation: generation, error: error)
             throw error
         }
         await audit.log(event: "tools_synced", fields: ["count": String(changes.allowedCount), "filteredOut": String(changes.filteredOutCount)])
@@ -345,27 +350,30 @@ actor ToolSynchronizer {
         }
     }
 
-    /// 中断（タイムアウト・キャンセル）で適用が途中で止まった場合に
-    /// 再同期を予約する。新しい世代が既に始まっている場合は、その世代が
+    /// 中断（タイムアウト・キャンセル）や一時的な上流エラーで同期が
+    /// 終わらなかった場合に再同期を予約する。再試行しても直らない
+    /// エラーでは予約しない。新しい世代が既に始まっている場合は、その世代が
     /// 収束させる（中断すればその世代が改めて予約する）ため予約しない。
     /// shutdown時は予約しない。
-    private func scheduleResyncIfInterrupted(generation: Int, error: any Error) {
+    private func scheduleResyncIfNeeded(generation: Int, error: any Error) {
         guard !isShutdown, generation >= latestSyncGeneration else { return }
-        let interrupted: Bool
-        if error is CancellationError {
-            interrupted = true
-        } else if let syncError = error as? ToolSyncError, case .timeout = syncError {
-            interrupted = true
-        } else {
-            interrupted = false
-        }
-        guard interrupted else { return }
+        guard !Self.isNonRetryableResyncError(error) else { return }
         resyncScheduledGeneration = max(resyncScheduledGeneration ?? generation, generation)
         guard resyncTask == nil else { return }
         resyncTask = Task { [weak self] in
-            await self?.runResync()
+            await self?.runResync(delayFirstAttempt: !Self.isInterruption(error))
         }
     }
+
+    /// 中断（タイムアウト・キャンセル）によるエラーか。それ以外の
+    /// 上流エラーは即座に返るため、次の試行まで待ち時間を置く。
+    private static func isInterruption(_ error: any Error) -> Bool {
+        if error is CancellationError { return true }
+        if let syncError = error as? ToolSyncError, case .timeout = syncError { return true }
+        return false
+    }
+
+    static let defaultResyncRetryDelay: Duration = .milliseconds(500)
 
     /// 再同期の最大試行回数。
     static let maxResyncAttempts = 3
@@ -400,8 +408,9 @@ actor ToolSynchronizer {
         return scheduled > handledScheduledGeneration && !ownGenerations.contains(scheduled)
     }
 
-    private func runResync() async {
+    private func runResync(delayFirstAttempt: Bool) async {
         var attempts = 0
+        var needsDelay = delayFirstAttempt
         var lastError: (any Error)?
         /// 自分自身の試行で開始した世代。通常エラーで失敗しても
         /// 自分の世代を「外部の新しい世代」と誤認して打ち切らない。
@@ -461,6 +470,16 @@ actor ToolSynchronizer {
                     continue resyncLoop
                 }
                 break resyncLoop
+            }
+            if needsDelay {
+                needsDelay = false
+                do {
+                    try await Task.sleep(for: resyncRetryDelay)
+                } catch {
+                    // キャンセルで起こされた場合。先頭の判定で終了する。
+                }
+                // 待つ間に shutdown や外部同期が起きうるため、先頭から判定し直す。
+                continue resyncLoop
             }
             attempts += 1
             let generationBox = GenerationBox()
@@ -532,6 +551,7 @@ actor ToolSynchronizer {
                     break resyncLoop
                 }
                 // タイムアウト・一時的な上流エラーは上限まで再試行する。
+                needsDelay = !Self.isInterruption(error)
                 continue resyncLoop
             }
         }

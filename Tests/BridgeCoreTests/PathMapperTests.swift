@@ -240,6 +240,30 @@ struct PathMapperReviewTests {
         #expect(result.structuredContent == .object(["error": .string("error at /workspaces/foo/A.swift:10")]))
     }
 
+    @Test func siblingDirectoryNotReplaced() {
+        let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/app", to: "/Users/me/app")])
+        func structured(_ string: String) -> Value? {
+            mapper.mapResultToContainer(
+                CallTool.Result(content: [], structuredContent: .object(["value": .string(string)]))
+            ).structuredContent?.objectValue?["value"]
+        }
+        // 名前の続きになる記号では、文章中でも途中まで変換しない。
+        for path in ["/Users/me/app+old/A.swift", "/Users/me/app@2x/A.swift", "file:///Users/me/app%20copy/A.swift"] {
+            #expect(text(mapper, "built \(path) ok") == "built \(path) ok")
+            #expect(structured(path) == .string(path))
+        }
+        // 値全体が1つのパスなら、文章では区切りになる記号でも厳密に照合する。
+        #expect(structured("/Users/me/app(old)/A.swift") == .string("/Users/me/app(old)/A.swift"))
+        #expect(structured("/Users/me/app/A(1).swift") == .string("/workspaces/app/A(1).swift"))
+        #expect(structured("/Users/me/app") == .string("/workspaces/app"))
+        // パスで始まる文章や列挙では、後ろのパスも変換する。
+        #expect(structured("/Users/me/app:10") == .string("/workspaces/app:10"))
+        #expect(structured("/Users/me/app/A.swift:1: see /Users/me/app/B.swift") == .string("/workspaces/app/A.swift:1: see /workspaces/app/B.swift"))
+        #expect(structured("/Users/me/app/A,/Users/me/app/B") == .string("/workspaces/app/A,/workspaces/app/B"))
+        // 左側の @ や + は区切りのまま（レスポンスファイル等）。
+        #expect(text(mapper, "swiftc @/Users/me/app/args.resp") == "swiftc @/workspaces/app/args.resp")
+    }
+
     @Test func fileURIArgumentsAndResourceLink() {
         let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")])
         #expect(mapper.mapToHost("file:///workspaces/foo/A.swift") == "file:///Users/me/foo/A.swift")

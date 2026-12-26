@@ -82,7 +82,19 @@ await server.addTool(
     return .text("spammed \(bytes) bytes")
 }
 
+await server.addTool(
+    Tool(name: "large_output", description: "Returns text of the given size", inputSchema: ["type": "object", "properties": ["bytes": ["type": "number"]]])
+) { arguments, _ in
+    // メッセージ長の上限超過で、プロセスが生きたまま接続だけが切れる場合のテスト用。
+    .text(String(repeating: "x", count: arguments["bytes"]?.intValue ?? 1))
+}
+
 let environment = ProcessInfo.processInfo.environment
+let logsOnExit = environment["MOCK_STDERR_ON_EXIT"] == "1"
+if logsOnExit {
+    // 終了処理に時間がかかる上流の再現。SIGTERM では落ちず、下の後始末まで進む。
+    signal(SIGTERM, SIG_IGN)
+}
 if let pidFile = environment["MOCK_PID_FILE"] {
     do {
         try String(ProcessInfo.processInfo.processIdentifier).write(toFile: pidFile, atomically: true, encoding: .utf8)
@@ -128,4 +140,10 @@ do {
 } catch {
     FileHandle.standardError.write(Data("mock-mcp-server: \(error)\n".utf8))
     exit(1)
+}
+if logsOnExit {
+    for index in 1...2 {
+        try await Task.sleep(for: .milliseconds(700))
+        FileHandle.standardError.write(Data("exit log \(index)\n".utf8))
+    }
 }

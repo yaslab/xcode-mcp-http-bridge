@@ -19,6 +19,8 @@ struct FileAuditSink: AuditSink {
     /// ローテーション失敗後、再試行までに追記を許すバイト数。
     /// 失敗のたびに毎回試行して標準エラーを埋めるのを防ぐ。
     static let rotationRetryInterval = 1 << 20
+    /// ファイルを開けず標準エラーへ切り替えた後、開き直しを試す間隔。
+    static let reopenRetryInterval: Duration = .seconds(30)
 
     /// ローテーションで使うファイル操作。テストで失敗を注入できるよう分離する。
     struct FileOperations: Sendable {
@@ -35,6 +37,8 @@ struct FileAuditSink: AuditSink {
         var createFile: @Sendable (String) -> Bool = {
             FileManager.default.createFile(atPath: $0, contents: nil, attributes: [.posixPermissions: 0o600])
         }
+        /// 開き直しの間隔判定に使う単調時計。
+        var now: @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
     }
 
     private let path: String
@@ -44,6 +48,8 @@ struct FileAuditSink: AuditSink {
     private var bytesWritten: Int
     /// 次にローテーションを試行する bytesWritten の閾値。
     private var nextRotationAttempt: Int
+    /// `fileHandle` が nil のとき、次に開き直しを試す時刻。
+    private var nextReopenAttempt: ContinuousClock.Instant?
 
     private(set) var writeFailureCount = 0
     private(set) var rotationFailureCount = 0
@@ -98,11 +104,10 @@ struct FileAuditSink: AuditSink {
     }
 
     mutating func write(_ data: Data) {
-        guard fileHandle != nil else {
-            FileHandle.standardError.write(data)
-            return
+        if fileHandle == nil {
+            reopenIfDue()
         }
-        if bytesWritten + data.count > nextRotationAttempt {
+        if fileHandle != nil, bytesWritten + data.count > nextRotationAttempt {
             rotate()
         }
         guard let handle = fileHandle else {
@@ -121,13 +126,48 @@ struct FileAuditSink: AuditSink {
         }
     }
 
+    /// 標準エラーへ切り替えた後、一定間隔でファイルを開き直す。
+    /// 一時的な fd 不足や容量不足の後も、以後の監査がファイルに残るようにする。
+    private mutating func reopenIfDue() {
+        let now = operations.now()
+        if let nextReopenAttempt, now < nextReopenAttempt { return }
+        nextReopenAttempt = now.advanced(by: Self.reopenRetryInterval)
+        if !FileManager.default.fileExists(atPath: path), !operations.createFile(path) {
+            return
+        }
+        do {
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        } catch {
+            FileHandle.standardError.write(
+                Data("警告: 監査ログファイルの権限を0600にできません: \(path): \(error)\n".utf8))
+        }
+        do {
+            let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+            bytesWritten = Int(try handle.seekToEnd())
+            fileHandle = handle
+        } catch {
+            FileHandle.standardError.write(
+                Data("警告: 監査ログファイルを開き直せません: \(path): \(error)\n".utf8))
+            return
+        }
+        nextRotationAttempt = maxFileSize
+        nextReopenAttempt = nil
+        FileHandle.standardError.write(
+            Data("監査ログのファイル出力を再開しました: \(path)\n".utf8))
+    }
+
     /// 現在のファイルを `<path>.1` へ移し、新しいファイルを作る（1世代のみ）。
     ///
     /// 退避はアトミック置換なので、前世代があっても置き換わり、
     /// 失敗した場合は現行・前世代とも失われず、追記を継続する。
-    /// 新規ファイルの作成・オープンに失敗した場合は標準エラーへ切り替える
-    /// （退避済みの前世代はそのまま残る）。
+    /// 新規ファイルの作成・オープンに失敗した場合は標準エラーへ切り替え、
+    /// 一定間隔で開き直す（退避済みの前世代はそのまま残る）。
     private mutating func rotate() {
+        defer {
+            if fileHandle == nil {
+                nextReopenAttempt = operations.now().advanced(by: Self.reopenRetryInterval)
+            }
+        }
         do {
             try fileHandle?.close()
         } catch {

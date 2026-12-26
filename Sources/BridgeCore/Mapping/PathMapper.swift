@@ -33,7 +33,8 @@ public struct PathMapping: Codable, Sendable, Equatable {
 ///
 /// 引数は文字列全体がマッピングのプレフィックスと一致する場合（と
 /// `file://` URI）にだけ置き換える。結果のテキスト・structuredContent・
-/// エラーメッセージは、埋め込まれたパスも置き換える。ただしファイル本文を
+/// エラーメッセージは、埋め込まれたパスも置き換える。structuredContent
+/// などの値全体が1つのパスなら、引数と同じ厳密な照合を使う。ただしファイル本文を
 /// 返すツールでは本文中のパスまで書き換わると編集が壊れるため、
 /// `disableResultTextPathMappingTools` に一致するツールでは結果テキストの
 /// 変換を無効にできる（structuredContent はプレフィックス一致のみ残る）。
@@ -168,17 +169,17 @@ public struct PathMapper: Sendable {
                 return .unknown(
                     type: type,
                     textEnabled
-                        ? mapValue(value, transform: mapTextToContainer)
+                        ? mapValue(value, transform: mapStructuredStringToContainer)
                         : mapValueToContainer(value))
             default:
                 return block
             }
         }
         if let structured = result.structuredContent {
-            // テキストと同じ変換を適用し、content と結果を揃える。
+            // 文章はテキストと同じ変換を適用し、content と結果を揃える。
             result.structuredContent =
                 textEnabled
-                ? mapValue(structured, transform: mapTextToContainer)
+                ? mapValue(structured, transform: mapStructuredStringToContainer)
                 : mapValueToContainer(structured)
         }
         return result
@@ -202,7 +203,7 @@ public struct PathMapper: Sendable {
         case .serverError(let code, let message, let data):
             return MCPError.serverError(
                 code: code, message: mapTextToContainer(message),
-                data: data.map { mapValue($0, transform: mapTextToContainer) })
+                data: data.map { mapValue($0, transform: mapStructuredStringToContainer) })
         case .resourceNotFound(let uri, let message):
             return MCPError.resourceNotFound(uri: mapToContainer(uri), message: map(message))
         case .headerMismatch(let message):
@@ -210,6 +211,22 @@ public struct PathMapper: Sendable {
         default:
             return error
         }
+    }
+
+    /// 構造化データ中の文字列を変換する。値全体が1つのパスなら境界が
+    /// 明確なので厳密に照合し、`/Users/me/app(old)` のような隣の
+    /// ディレクトリを途中まで変換しない。それ以外は文章として扱う。
+    private func mapStructuredStringToContainer(_ string: String) -> String {
+        Self.isSinglePath(string) ? mapToContainer(string) : mapTextToContainer(string)
+    }
+
+    /// 文字列全体が1つの絶対パス（または file URI）とみなせるか。
+    /// 空白や区切り文字を含むものは、`path:10: error` やパスの列挙と
+    /// 区別できないため対象にしない。
+    private static func isSinglePath(_ string: String) -> Bool {
+        let path = string.hasPrefix("file:///") ? string.dropFirst("file://".count) : string[...]
+        guard path.hasPrefix("/") else { return false }
+        return !path.contains { $0.isWhitespace || ":,;\"'`".contains($0) }
     }
 
     /// テキスト中に埋め込まれたパスも置き換える（Mac側 → コンテナ側）。
@@ -279,6 +296,9 @@ public struct PathMapper: Sendable {
             let next = after.dropFirst().first
             return !(next?.isLetter == true || next?.isNumber == true)
         }
+        // `app+old`・`app@2x`・`app%20copy` は別のディレクトリ名。左境界では
+        // `@/path/args.resp` のように直前に来るため、右境界だけで見る。
+        if first == "+" || first == "@" || first == "%" { return false }
         return !isPathConstituent(first)
     }
 }

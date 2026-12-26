@@ -30,6 +30,22 @@ extension BridgeIntegrationTests {
                 #expect(body.contains("/workspaces/foo/App.xcodeproj"), "\(body)")
             }
         }
+        @Test func stderrDuringShutdownIsRecorded() async throws {
+            // close 開始後、上流が終了処理中に出したログも監査ログに残る。
+            let auditPath = NSTemporaryDirectory() + "bridge-stderr-\(UUID().uuidString).log"
+            defer { removeTemporaryFile(auditPath) }
+            let router = try makeRouter(upstreamEnvironment: ["MOCK_STDERR_ON_EXIT": "1"], auditLogPath: auditPath)
+            try await withStartedRouter(router) {
+                let sessionID = try await openSession(router)
+                let response = await router.handle(
+                    MCP.HTTPRequest(method: "DELETE", headers: ["Host": "127.0.0.1:18765", "Mcp-Session-Id": sessionID], path: "/mcp"))
+                #expect(response.statusCode == 200)
+                // DELETE は close の完了まで待つので、この時点で書き終わっている。
+                let contents = try String(contentsOfFile: auditPath, encoding: .utf8)
+                #expect(contents.contains("exit log 1"), "\(contents)")
+                #expect(contents.contains("exit log 2"), "\(contents)")
+            }
+        }
         @Test func massiveStderrDoesNotBlockToolCalls() async throws {
             let auditPath = NSTemporaryDirectory() + "bridge-stderr-\(UUID().uuidString).log"
             defer { removeTemporaryFile(auditPath) }

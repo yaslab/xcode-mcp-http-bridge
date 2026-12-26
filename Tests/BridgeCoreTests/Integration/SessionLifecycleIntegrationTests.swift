@@ -139,6 +139,28 @@ extension BridgeIntegrationTests {
                 #expect(reopened != survivor)
             }
         }
+        @Test func upstreamDisconnectWithLiveProcessFreesSession() async throws {
+            // 上限を超えるメッセージでSDKが接続を閉じても、上流プロセスは
+            // 生きている。使えないセッションを残さず解放し、404で再初期化を促す。
+            let router = try makeRouter(maxSessions: 1)
+            try await withStartedRouter(router) {
+                let sessionID = try await openSession(router)
+                let bytes = UpstreamConnection.maximumMessageLength + 1
+                let response = await post(
+                    router, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"large_output","arguments":{"bytes":\#(bytes)}}}"#, sessionID: sessionID)
+                let messages = try await Self.collectMessages(response).joined(separator: "\n")
+                #expect(messages.contains("\"error\""), "\(messages.prefix(500))")
+
+                try await waitUntil(timeoutSeconds: 10) {
+                    await router.dropDeadSessionsIfNeeded()
+                    return await router.activeSessionCount == 0
+                }
+                let stale = await post(router, body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#, sessionID: sessionID)
+                #expect(stale.statusCode == 404)
+                let reopened = try await openSession(router)
+                #expect(reopened != sessionID)
+            }
+        }
         @Test func notificationStreamDoesNotExtendIdleTimeout() async throws {
             let router = try makeRouter(maxSessions: 1, idleTimeoutSeconds: 1)
             try await withStartedRouter(router) {

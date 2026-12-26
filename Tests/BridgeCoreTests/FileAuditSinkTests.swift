@@ -177,6 +177,46 @@ struct FileAuditSinkTests {
         #expect(sink.rotationFailureCount == 1)
     }
 
+    @Test func reopensFileAfterRotationFailure() throws {
+        let path = temporaryPath()
+        defer {
+            removeTemporaryFile(path)
+            removeTemporaryFile(path + ".1")
+        }
+        let clock = ManualClock()
+        let counter = Counter()
+        let realCreateFile = FileAuditSink.FileOperations().createFile
+        var operations = FileAuditSink.FileOperations()
+        operations.now = { clock.now() }
+        // 2回目（ローテーション直後）と3回目（最初の開き直し）の作成だけ失敗させる。
+        operations.createFile = { path in
+            let count = counter.increment()
+            return count == 2 || count == 3 ? false : realCreateFile(path)
+        }
+        var sink = try #require(FileAuditSink(path: path, maxFileSize: 100, operations: operations))
+        for index in 0..<10 {
+            sink.write(line(index))
+        }
+        #expect(!FileManager.default.fileExists(atPath: path))
+        // 間隔が過ぎるまでは、書き込みのたびに試さない。
+        #expect(counter.count == 2)
+
+        clock.advance(seconds: 31)
+        sink.write(line(10))
+        sink.write(line(11))
+        #expect(counter.count == 3)
+        #expect(!FileManager.default.fileExists(atPath: path))
+
+        clock.advance(seconds: 31)
+        sink.write(line(12))
+        sink.write(line(13))
+        #expect(try contents(path) == String(decoding: line(12) + line(13), as: UTF8.self))
+        #expect(sink.currentBytesWritten == line(12).count + line(13).count)
+        let attributes = try FileManager.default.attributesOfItem(atPath: path)
+        #expect(attributes[.posixPermissions] as? Int == 0o600)
+        #expect(try contents(path + ".1").contains("\"index\":\"0\""))
+    }
+
     @Test func appendsToExistingFileAndTightensPermissions() throws {
         let path = temporaryPath()
         defer { removeTemporaryFile(path) }
