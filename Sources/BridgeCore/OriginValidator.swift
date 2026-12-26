@@ -87,7 +87,8 @@ public struct BridgeOriginValidator: HTTPRequestValidator {
     } else {
       guard port == 80 else { return false }
     }
-    return host == "localhost" || host == "::1" || host.hasPrefix("127.")
+    return host == "localhost" || host == "::1"
+      || (host.hasPrefix("127.") && isIPLiteral(host))
   }
 
   /// Host ヘッダー（または Origin の authority）をホスト名とポートに分ける。

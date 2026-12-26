@@ -24,6 +24,9 @@ public struct BridgeConfig: Codable, Sendable {
   public var allowedTools: [String]?
   /// 拒否するツールのパターン。`allowedTools` より優先する。
   public var deniedTools: [String]
+  /// 結果テキストのパスマッピングを無効にするツールのパターン。
+  /// ファイル本文を返すツールで本文中のパスが書き換わるのを防ぐ。
+  public var disableResultTextPathMappingTools: [String]
 
   public init(
     listenHost: String = "127.0.0.1",
@@ -35,7 +38,8 @@ public struct BridgeConfig: Codable, Sendable {
     idleTimeoutSeconds: Int = 600,
     maxSessions: Int = 4,
     allowedTools: [String]? = nil,
-    deniedTools: [String] = []
+    deniedTools: [String] = [],
+    disableResultTextPathMappingTools: [String] = []
   ) {
     self.listenHost = listenHost
     self.port = port
@@ -47,6 +51,7 @@ public struct BridgeConfig: Codable, Sendable {
     self.maxSessions = maxSessions
     self.allowedTools = allowedTools
     self.deniedTools = deniedTools
+    self.disableResultTextPathMappingTools = disableResultTextPathMappingTools
   }
 
   /// 設定から作るツール許可リスト判定。
@@ -54,9 +59,17 @@ public struct BridgeConfig: Codable, Sendable {
     ToolFilter(allowedTools: allowedTools, deniedTools: deniedTools)
   }
 
-  private enum CodingKeys: String, CodingKey {
+  private enum CodingKeys: String, CodingKey, CaseIterable {
     case listenHost, port, upstreamCommand, upstreamEnvironment, pathMappings, auditLogPath,
-      idleTimeoutSeconds, maxSessions, allowedTools, deniedTools
+      idleTimeoutSeconds, maxSessions, allowedTools, deniedTools,
+      disableResultTextPathMappingTools
+  }
+
+  private struct AnyCodingKey: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
   }
 
   /// 旧設定キー。`listenHost` が無い場合のみ読む。
@@ -65,6 +78,13 @@ public struct BridgeConfig: Codable, Sendable {
   }
 
   public init(from decoder: Decoder) throws {
+    // 未知のキーは誤記の可能性が高い。特に allowedTools の誤記が
+    // 全ツール許可につながるため、警告でなくエラーにする。
+    let allKeys = try decoder.container(keyedBy: AnyCodingKey.self)
+    let known = Set(CodingKeys.allCases.map(\.rawValue) + ["host"])
+    for key in allKeys.allKeys where !known.contains(key.stringValue) {
+      throw ConfigError.unknownKey(key.stringValue)
+    }
     let container = try decoder.container(keyedBy: CodingKeys.self)
     let defaults = BridgeConfig()
     let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
@@ -92,6 +112,9 @@ public struct BridgeConfig: Codable, Sendable {
     deniedTools =
       try container.decodeIfPresent([String].self, forKey: .deniedTools)
       ?? defaults.deniedTools
+    disableResultTextPathMappingTools =
+      try container.decodeIfPresent([String].self, forKey: .disableResultTextPathMappingTools)
+      ?? defaults.disableResultTextPathMappingTools
   }
 
   public static func load(from url: URL) throws -> BridgeConfig {
@@ -103,7 +126,17 @@ public struct BridgeConfig: Codable, Sendable {
   public var isLoopbackListenHost: Bool {
     let host = listenHost.lowercased()
     return host == "localhost" || host == "::1" || host == "[::1]"
-      || host.hasPrefix("127.")
+      || Self.isLoopbackIPv4(host)
+  }
+
+  /// `127.` で始まるドメイン名（127.0.0.1.evil.example 等）を
+  /// ループバックと誤認しないよう、IPv4リテラルとして検証する。
+  static func isLoopbackIPv4(_ host: String) -> Bool {
+    let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 4, parts[0] == "127" else { return false }
+    return parts.allSatisfy { part in
+      !part.isEmpty && part.allSatisfy(\.isNumber) && Int(part).map { $0 <= 255 } == true
+    }
   }
 
   public func validate() throws {
@@ -125,7 +158,7 @@ public struct BridgeConfig: Codable, Sendable {
     guard maxSessions > 0 else {
       throw ConfigError.invalidMaxSessions(maxSessions)
     }
-    for pattern in (allowedTools ?? []) + deniedTools {
+    for pattern in (allowedTools ?? []) + deniedTools + disableResultTextPathMappingTools {
       guard !pattern.trimmingCharacters(in: .whitespaces).isEmpty else {
         throw ConfigError.emptyToolPattern
       }
@@ -135,6 +168,10 @@ public struct BridgeConfig: Codable, Sendable {
     for mapping in pathMappings {
       guard mapping.from.hasPrefix("/"), mapping.to.hasPrefix("/") else {
         throw ConfigError.pathMappingNotAbsolute(mapping.from, mapping.to)
+      }
+      // to がルートだと全パスが対象になり誤変換が避けられないため拒否する。
+      guard mapping.to != "/" else {
+        throw ConfigError.pathMappingToRoot(mapping.from)
       }
       guard seenFrom.insert(mapping.from).inserted else {
         throw ConfigError.duplicatePathMapping(mapping.from)
@@ -156,6 +193,8 @@ public enum ConfigError: Error, CustomStringConvertible {
   case pathMappingNotAbsolute(String, String)
   case duplicatePathMapping(String)
   case emptyToolPattern
+  case unknownKey(String)
+  case pathMappingToRoot(String)
 
   public var description: String {
     switch self {
@@ -177,6 +216,10 @@ public enum ConfigError: Error, CustomStringConvertible {
       return "pathMappings に重複があります: \(path)"
     case .emptyToolPattern:
       return "allowedTools / deniedTools に空のパターンがあります"
+    case .unknownKey(let key):
+      return "設定に未知のキーがあります（誤記ではありませんか）: \(key)"
+    case .pathMappingToRoot(let from):
+      return "pathMappings の to にルート \"/\" は指定できません: \(from)"
     }
   }
 }

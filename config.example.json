@@ -19,5 +19,6 @@
     "BuildProject"
   ],
   "deniedTools": [],
-  "maxSessions": 4
+  "maxSessions": 4,
+  "disableResultTextPathMappingTools": []
 }

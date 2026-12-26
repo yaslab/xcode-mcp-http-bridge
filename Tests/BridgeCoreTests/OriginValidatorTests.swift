@@ -55,3 +55,19 @@ final class OriginValidatorTests: XCTestCase {
     XCTAssertNil(validator.validate(request, context: context))
   }
 }
+
+extension OriginValidatorTests {
+  func testLoopbackDomainOriginRejected() {
+    let validator = BridgeOriginValidator(port: 8765)
+    let request = MCP.HTTPRequest(
+      method: "POST",
+      headers: [
+        "Origin": "http://127.0.0.1.evil.example:8765",
+        "Host": "127.0.0.1:8765",
+      ],
+      path: "/mcp")
+    let response = validator.validate(
+      request, context: HTTPValidationContext(method: "POST"))
+    XCTAssertEqual(response?.statusCode, 403)
+  }
+}
