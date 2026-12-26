@@ -169,10 +169,33 @@ python3 -m unittest discover -s scripts/smoke
 
 スモーク実行時の承認待ちは既定では自動承認しない。`SMOKE_AUTO_APPROVE=1` を付けた
 場合だけ、テスト開始前からあった要求を除き、対象エージェント
-（`SMOKE_AGENT_NAME`、パスは `SMOKE_REAL_WORKSPACE` 配下か `SMOKE_AGENT_PATH` と
-一致）と対象フォルダ（`SMOKE_REAL_WORKSPACE` を含む `subtreeRoot`）と確認できた
-要求だけを `--for-24-hours` で承認する。ワークスペースを開く際の実行先解決
+（`SMOKE_AGENT_NAME` と一致し、パスは `SMOKE_REAL_WORKSPACE` 配下か
+`SMOKE_AGENT_PATH` と一致するもの）と対象フォルダ（`subtreeRoot` が
+`SMOKE_REAL_WORKSPACE` 自体か、`SMOKE_ALLOWED_FOLDER_ROOTS` で明示した
+許容ルートで、`projectName` が一致するもの。ホーム等の広範囲ルートは
+明示されても拒否）と確認できた要求だけを `--for-24-hours` で承認する。
+自動承認時は、名前だけで承認しないよう `SMOKE_AGENT_PATH` または
+`SMOKE_REAL_WORKSPACE` のどちらかが必須。ワークスペースを開く際の実行先解決
 タイムアウトは `SMOKE_OPEN_ATTEMPTS`（既定4）回までリトライする。
+
+スモークスクリプトの環境変数は次のとおり。Actions側の値は
+[.github/workflows/xcode-mcp-smoke.yml](.github/workflows/xcode-mcp-smoke.yml) の設定。
+
+| 環境変数 | 説明 | 既定値 | Actions側 |
+|---|---|---|---|
+| `BRIDGE_URL` | ブリッジのURL | `http://127.0.0.1:8765` | 既定値 |
+| `SMOKE_WORKDIR` | 応答ファイル等の作業ディレクトリ | カレントディレクトリ | `$RUNNER_TEMP/smoke` |
+| `SMOKE_CONTAINER_WORKSPACE` | ワークスペースを開くときのコンテナ側パス | `/workspaces/xcode-mcp-http-bridge` | `/workspaces/xcode-mcp-http-bridge` |
+| `SMOKE_REAL_WORKSPACE` | Mac側のワークスペース実パス | （未設定） | `$GITHUB_WORKSPACE` |
+| `SMOKE_AUTO_APPROVE` | 自動承認を有効にする（`1` で有効） | `0` | `1` |
+| `SMOKE_AGENT_NAME` | 自動承認の対象エージェント名 | `xcode-mcp-http-bridge` | 既定値 |
+| `SMOKE_AGENT_PATH` | 自動承認の対象エージェントの実行ファイルパス | （未設定） | （未設定） |
+| `SMOKE_ALLOWED_FOLDER_ROOTS` | フォルダ承認で追加で許容するルート（コロン区切り） | （未設定） | ワークスペースの親ディレクトリ |
+| `SMOKE_APPROVAL_ATTEMPTS` | 承認待ち時のツール呼び出しの最大試行回数（初回を含む） | `5` | 既定値 |
+| `SMOKE_OPEN_ATTEMPTS` | ワークスペースを開く最大試行回数（初回を含む） | `4` | 既定値 |
+| `SMOKE_OPEN_RETRY_DELAY` | ワークスペースを開くリトライ間隔（秒） | `15` | 既定値 |
+| `SMOKE_BUILD_TIMEOUT` | ビルドのタイムアウト（秒） | `1200` | `1500` |
+| `SMOKE_SKIP_BUILD` | ワークスペースを開く処理とビルドを省略する（`1` で省略） | `0` | 既定値 |
 
 ## Mac実機確認・常駐・署名
 
