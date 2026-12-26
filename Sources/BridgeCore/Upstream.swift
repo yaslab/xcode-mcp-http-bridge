@@ -114,7 +114,7 @@ public final class UpstreamConnection: @unchecked Sendable {
       fromUpstreamRead: fromUpstream.readEnd,
       stderrRead: stderrPipe.readEnd
     )
-    state.connection = connection
+    state.attach(connection)
     connection.startDrainingStderr(audit: audit)
 
     do {
@@ -144,9 +144,9 @@ public final class UpstreamConnection: @unchecked Sendable {
       let data = handle.availableData
       if data.isEmpty {
         handle.readabilityHandler = nil
-        // stderr の EOF は子プロセス終了の合図。run の body は
-        // キャンセルまで待つため、ここで終了を記録する。
-        self.markFinished()
+        // stderr の EOF は書き込み側が閉じただけであり、プロセス終了を
+        // 意味しない。生存判定は Subprocess.run の完了で行うため、
+        // ここでは残りのバッファを流して読み取りを終えるだけにする。
         if let line = buffer.flush() {
           Task { await audit.log(event: "upstream_stderr", fields: ["line": line]) }
         }
@@ -187,9 +187,30 @@ public final class UpstreamConnection: @unchecked Sendable {
 }
 
 /// runTask 完了を接続へ伝えるための弱参照ホルダ。
+/// run が接続オブジェクトの設定前に完了しても取りこぼさないよう、
+/// 終了状態自体を保持し、接続時に伝える。
 private final class RunState: @unchecked Sendable {
-  weak var connection: UpstreamConnection?
-  func markFinished() { connection?.markFinished() }
+  private let lock = NSLock()
+  private weak var connection: UpstreamConnection?
+  private var finished = false
+
+  func attach(_ connection: UpstreamConnection) {
+    let alreadyFinished = lock.withLock {
+      self.connection = connection
+      return finished
+    }
+    if alreadyFinished {
+      connection.markFinished()
+    }
+  }
+
+  func markFinished() {
+    let connection = lock.withLock {
+      finished = true
+      return self.connection
+    }
+    connection?.markFinished()
+  }
 }
 
 public enum UpstreamError: Error, CustomStringConvertible {

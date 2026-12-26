@@ -442,4 +442,26 @@ final class BridgeIntegrationTests: XCTestCase {
       XCTAssertLessThanOrEqual(received, 2)
     }
   }
+
+  func testStderrEOFDoesNotKillSession() async throws {
+    let router = try makeRouter(maxSessions: 1)
+    await router.start()
+    defer { Task { await router.shutdown() } }
+
+    let sessionID = try await openSession(router)
+    let closeResponse = await post(
+      router,
+      body:
+        #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"close_stderr","arguments":{}}}"#,
+      sessionID: sessionID
+    )
+    XCTAssertEqual(closeResponse.statusCode, 200)
+    _ = try await Self.collectMessages(closeResponse)
+    // stderr の EOF がブリッジ側に届くまで待つ。
+    try await Task.sleep(for: .milliseconds(500))
+
+    // プロセスは生きているので、同じセッションで通常どおり呼べる。
+    let body = try await callEcho(router, sessionID: sessionID)
+    XCTAssertTrue(body.contains("/workspaces/foo/App.xcodeproj"), body)
+  }
 }

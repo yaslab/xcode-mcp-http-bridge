@@ -1,6 +1,12 @@
 import Foundation
 import MCP
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 // テスト用モックstdio MCPサーバー。
 // - echo_path: 引数 path をそのままテキストと structuredContent で返す
 // - add_dynamic_tool: 新しいツールを登録し list_changed を発生させる
@@ -57,6 +63,18 @@ await server.addTool(
 ) { _, _ in
   // 上流が突然落ちた場合のブリッジの挙動をテストするため、即座に終了する。
   exit(0)
+}
+
+await server.addTool(
+  Tool(
+    name: "close_stderr",
+    description: "Closes stderr but keeps running",
+    inputSchema: ["type": "object", "properties": [:]]
+  )
+) { _, _ in
+  // stderr の EOF をプロセス終了と誤認しないことのテスト用。
+  close(STDERR_FILENO)
+  return .text("stderr closed")
 }
 
 try await server.start(transport: StdioTransport())
