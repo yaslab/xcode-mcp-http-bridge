@@ -9,7 +9,7 @@ BASE="${BRIDGE_URL:-http://127.0.0.1:8765}"
 WORKDIR="${SMOKE_WORKDIR:-$PWD}"
 mkdir -p "$WORKDIR"
 
-log() { echo "[smoke] $*"; }
+log() { echo "[smoke] $*" >&2; }
 
 # 保留中の承認リクエストをすべて承認する。未署名では --always が通らない
 # 可能性があるため、失敗したら --for-24-hours にフォールバックする。
@@ -18,8 +18,10 @@ approve_pending() {
   status_json="$(xcrun mcp-server status --format json 2>/dev/null || true)"
   [ -n "$status_json" ] || return 0
   echo "$status_json" > "$WORKDIR/mcp-server-status.json"
-  # status JSONの正確な形は未確認のため、pending/request系キー配下の
-  # UUIDらしき文字列を広く拾う。既に許可済みのIDを再承認しても害はない想定。
+  # status JSONの実形式: permission.permittedFolders[{id, subtreeRoot}] 等。
+  # 許可済み（permitted*）配下のidは保留ではないので拾わない。
+  # 保留リクエストの正確な形は未確認のため、pending/request系キー配下の
+  # UUIDだけを拾う。拾えなくてもスモークは続行する。
   ids="$(printf '%s' "$status_json" | python3 -c '
 import json, re, sys
 try:
@@ -27,17 +29,19 @@ try:
 except Exception:
     sys.exit(0)
 found = []
-def walk(node, key_hint=""):
+def walk(node, in_pending=False):
     if isinstance(node, dict):
         for k, v in node.items():
-            walk(v, k.lower())
+            lk = k.lower()
+            if lk.startswith("permitted"):
+                continue
+            walk(v, in_pending or "pending" in lk or "request" in lk)
     elif isinstance(node, list):
         for v in node:
-            walk(v, key_hint)
-    elif isinstance(node, str):
+            walk(v, in_pending)
+    elif isinstance(node, str) and in_pending:
         if re.fullmatch(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}", node):
-            if any(h in key_hint for h in ("pending", "request", "id")):
-                found.append(node)
+            found.append(node)
 walk(data)
 print("\n".join(dict.fromkeys(found)))
 ' 2>/dev/null || true)"
@@ -66,7 +70,7 @@ initialize() {
     log "initialize attempt $attempt: HTTP $code"
     cat "$body" >&2 || true
     if [ "$code" = "200" ]; then
-      session="$(grep -i '^mcp-session-id:' "$headers" | head -1 | tr -d '\r' | cut -d' ' -f2)"
+      session="$(tr -d '\r' < "$headers" | awk 'tolower($0) ~ /^mcp-session-id:/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }')"
       if [ -n "$session" ]; then
         printf '%s' "$session"
         return 0
@@ -97,7 +101,9 @@ last = ""
 for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
     line = line.strip()
     if line.startswith("data:"):
-        last = line[5:].strip()
+        payload = line[5:].strip()
+        if payload:
+            last = payload
     elif line.startswith("{"):
         last = line
 print(last)
@@ -113,8 +119,6 @@ main() {
     sleep 2
   done
   curl -sf --max-time 2 "$BASE/health" >/dev/null || { log "bridge did not come up"; return 1; }
-
-  approve_pending
 
   local session
   session="$(initialize)" || { log "initialize failed"; return 1; }
