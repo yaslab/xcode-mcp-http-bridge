@@ -111,29 +111,33 @@ public struct PathMapper: Sendable {
   /// テキスト中に埋め込まれたパスも置き換える。
   /// プレフィックスの直後がパス区切りか終端・非パス文字の場合だけ置き換え、
   /// `/Users/me/foobar` のような部分一致の誤爆を避ける。
+  /// 元の文字列を一度だけ走査し、各位置で最長一致を適用する。
+  /// 変換済みの部分は再評価しないため、あるマッピングの変換結果が
+  /// 別のマッピングの対象になって連鎖変換されることはない。
   private func mapTextToContainer(_ text: String) -> String {
-    var text = text
-    for mapping in mappings.sorted(by: { $0.to.count > $1.to.count }) {
-      text = Self.replacePathPrefix(in: text, from: mapping.to, to: mapping.from)
-    }
-    return text
-  }
-
-  static func replacePathPrefix(in text: String, from: String, to: String) -> String {
-    guard !from.isEmpty else { return text }
+    let sorted = mappings.sorted(by: { $0.to.count > $1.to.count })
     var result = ""
-    var rest = Substring(text)
-    while let range = rest.range(of: from) {
-      let after = rest[range.upperBound...]
-      let boundaryOK =
-        after.isEmpty || after.first == "/"
-        || !(after.first!.isLetter || after.first!.isNumber || after.first == "_"
-          || after.first == "-" || after.first == ".")
-      result += rest[..<range.lowerBound]
-      result += boundaryOK ? to : from
-      rest = after
+    var index = text.startIndex
+    while index < text.endIndex {
+      let rest = text[index...]
+      var matched = false
+      for mapping in sorted where !mapping.to.isEmpty && rest.hasPrefix(mapping.to) {
+        let after = rest.dropFirst(mapping.to.count)
+        let boundaryOK =
+          after.isEmpty || after.first == "/"
+          || !(after.first!.isLetter || after.first!.isNumber || after.first == "_"
+            || after.first == "-" || after.first == ".")
+        guard boundaryOK else { continue }
+        result += mapping.from
+        index = text.index(index, offsetBy: mapping.to.count)
+        matched = true
+        break
+      }
+      if !matched {
+        result.append(text[index])
+        index = text.index(after: index)
+      }
     }
-    result += rest
     return result
   }
 }

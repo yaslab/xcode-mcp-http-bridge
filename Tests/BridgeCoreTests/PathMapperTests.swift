@@ -141,6 +141,41 @@ final class PathMapperBoundaryTests: XCTestCase {
     ])
     XCTAssertEqual(mapper.mapToHost("/workspaces/foo/"), "/Users/me/foo/")
   }
+
+  func testTextMappingDoesNotChain() {
+    // /workspace -> /Users/me/project と /container -> /workspace のように
+    // 変換結果が別のマッピング対象になっても連鎖変換しない。
+    let mapper = PathMapper(mappings: [
+      PathMapping(from: "/workspace", to: "/Users/me/project"),
+      PathMapping(from: "/container", to: "/workspace"),
+    ])
+    let result = mapper.mapResultToContainer(
+      CallTool.Result(
+        content: [.text("built /Users/me/project/App.swift")],
+        structuredContent: .object(["path": .string("/Users/me/project/App.swift")])
+      )
+    )
+    XCTAssertEqual(result.content.first?.textValue, "built /workspace/App.swift")
+    // テキストと structuredContent で結果が一致する。
+    XCTAssertEqual(
+      result.structuredContent,
+      .object(["path": .string("/workspace/App.swift")])
+    )
+  }
+
+  func testTextMappingMultipleOccurrences() {
+    let mapper = PathMapper(mappings: [
+      PathMapping(from: "/workspaces/foo", to: "/Users/me/foo"),
+      PathMapping(from: "/workspaces", to: "/Users/me"),
+    ])
+    let result = mapper.mapResultToContainer(
+      CallTool.Result(
+        content: [.text("/Users/me/foo/a.swift and /Users/me/other/b.swift")])
+    )
+    XCTAssertEqual(
+      result.content.first?.textValue,
+      "/workspaces/foo/a.swift and /workspaces/other/b.swift")
+  }
 }
 
 final class ConfigValidationTests: XCTestCase {
