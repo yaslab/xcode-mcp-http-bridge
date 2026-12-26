@@ -45,7 +45,13 @@ final class ToolInvoker: Sendable {
     /// ツールを1回実行し、結果を下流向けに変換して返す。
     func invoke(toolName: String, arguments: [String: Value], context: Server.HandlerContext) async throws -> CallTool.Result {
         let mappedArguments = arguments.mapValues { mapper.mapValueToHost($0) }
-        let started = Date()
+        // 実行時間は単調時計で測る。壁時計だとNTP補正などで負や跳ねがあり得る。
+        // 監査ログの日時（ts）は壁時計のまま変えない。
+        let clock = ContinuousClock()
+        let started = clock.now
+        func durationMs() -> String {
+            String(Int(started.duration(to: clock.now) / .milliseconds(1)))
+        }
         let callID = UUID().uuidString
         var auditFields: [String: String] = ["tool": toolName, "call": callID, "requestID": String(describing: context.requestID)]
         if let sessionID { auditFields["session"] = sessionID }
@@ -73,18 +79,18 @@ final class ToolInvoker: Sendable {
             await finish()
             await audit.log(
                 event: "tool_result",
-                fields: auditFields.merging(["isError": String(result.isError), "durationMs": String(Int(Date().timeIntervalSince(started) * 1000))]) { $1 }
+                fields: auditFields.merging(["isError": String(result.isError), "durationMs": durationMs()]) { $1 }
             )
             return mapper.mapResultToContainer(result, toolName: toolName)
         } catch is CancellationError {
             await finish()
-            await audit.log(event: "tool_cancelled", fields: auditFields.merging(["durationMs": String(Int(Date().timeIntervalSince(started) * 1000))]) { $1 })
+            await audit.log(event: "tool_cancelled", fields: auditFields.merging(["durationMs": durationMs()]) { $1 })
             throw CancellationError()
         } catch {
             await finish()
             await audit.log(
                 event: "tool_error",
-                fields: auditFields.merging(["error": String(describing: error), "durationMs": String(Int(Date().timeIntervalSince(started) * 1000))]) { $1 }
+                fields: auditFields.merging(["error": String(describing: error), "durationMs": durationMs()]) { $1 }
             )
             throw mapper.mapErrorToContainer(error)
         }
