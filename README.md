@@ -159,6 +159,13 @@ swift test
 パスマッピングの往復、複数セッションの同時接続と上限超過時の拒否、上流死亡時の解放、Origin検証を確認する。
 Xcode実機（mcpbridge）との接続はmacOS上で別途確認が要る。
 
+スモークテスト（`scripts/xcode-mcp-smoke.sh`）のPython部分は `scripts/smoke/smoke.py` に
+分離してあり、単体テストはLinuxでも実行できる。
+
+```sh
+python3 -m unittest discover -s scripts/smoke
+```
+
 ## Mac実機確認・常駐・署名
 
 - 実機確認手順: [docs/mac-verification.md](docs/mac-verification.md)

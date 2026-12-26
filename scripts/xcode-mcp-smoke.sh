@@ -10,7 +10,13 @@
 # （pendingAgentApprovals）とフォルダ承認（pendingFolderApprovals、
 # subtreeRoot が親ディレクトリの場合がある）は別途必要なことがある。
 # SMOKE_SKIP_BUILD=1 で開く/ビルドを省略する（モック上流でのローカル確認用）。
+# Python部分は scripts/smoke/smoke.py に分離してある。単体テストは
+#   python3 -m unittest discover -s scripts/smoke
+# でLinuxでも実行できる。
 set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SMOKE_PY="$SCRIPT_DIR/smoke/smoke.py"
 
 BASE="${BRIDGE_URL:-http://127.0.0.1:8765}"
 WORKDIR="${SMOKE_WORKDIR:-$PWD}"
@@ -35,48 +41,8 @@ approve_pending() {
   status_json="$(xcrun mcp-server status --format json 2>/dev/null || true)"
   [ -n "$status_json" ] || return 1
   echo "$status_json" > "$WORKDIR/mcp-server-status.json"
-  # status JSONの実形式（2026-12-26のActions実行で確認）:
-  #   permission.pendingAgentApprovals[{id, status:"pending", subject:{agent:...}}]
-  #   permission.pendingFolderApprovals[{id, status:"pending", subject:{folder:{_0:{subtreeRoot}}}}]
-  #   permission.permittedFolders[{id, subtreeRoot}]  <- 許可済み。承認対象ではない
-  # permittedFolders にワークスペースがあっても、エージェント承認と
-  # フォルダ承認（subtreeRootが親ディレクトリ）が別途保留になる。
-  # まずこの2配列のidだけを拾い、形が変わって拾えなければ
-  # pending/request系キー配下のUUIDへフォールバックする
-  # （permitted* 配下はどちらでも拾わない）。
-  ids="$(printf '%s' "$status_json" | python3 -c '
-import json, re, sys
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-found = []
-permission = data.get("permission") or {}
-for key, label in (("pendingAgentApprovals", "agent"), ("pendingFolderApprovals", "folder")):
-    for item in permission.get(key) or []:
-        if isinstance(item, dict) and item.get("id") and item.get("status", "pending") == "pending":
-            found.append((label, item["id"]))
-if not found:
-    def walk(node, in_pending=False):
-        if isinstance(node, dict):
-            for k, v in node.items():
-                lk = k.lower()
-                if lk.startswith("permitted"):
-                    continue
-                walk(v, in_pending or "pending" in lk or "request" in lk)
-        elif isinstance(node, list):
-            for v in node:
-                walk(v, in_pending)
-        elif isinstance(node, str) and in_pending:
-            if re.fullmatch(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}", node):
-                found.append(("pending", node))
-    walk(data)
-seen = set()
-for label, request_id in found:
-    if request_id not in seen:
-        seen.add(request_id)
-        print(label + "\t" + request_id)
-' 2>/dev/null || true)"
+  # 保留の拾い方は scripts/smoke/smoke.py の pending_approvals を参照。
+  ids="$(printf '%s' "$status_json" | python3 "$SMOKE_PY" pending-approvals 2>/dev/null || true)"
   while IFS="$(printf '\t')" read -r kind id; do
     [ -n "$id" ] || continue
     APPROVED_COUNT=$((APPROVED_COUNT + 1))
@@ -139,19 +105,7 @@ post() {
 
 # SSE応答（data: {...}）から最後のJSONを取り出す
 extract_json() {
-  python3 -c '
-import sys
-last = ""
-for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
-    line = line.strip()
-    if line.startswith("data:"):
-        payload = line[5:].strip()
-        if payload:
-            last = payload
-    elif line.startswith("{"):
-        last = line
-print(last)
-' "$1"
+  python3 "$SMOKE_PY" extract-json "$1"
 }
 
 
@@ -159,11 +113,7 @@ print(last)
 # $1: session, $2: id, $3: tool name, $4: arguments JSON, $5: 出力ファイル, $6: タイムアウト秒
 call_tool_stream() {
   local body
-  body="$(python3 -c '
-import json, sys
-print(json.dumps({"jsonrpc":"2.0","id":int(sys.argv[1]),"method":"tools/call",
-                  "params":{"name":sys.argv[2],"arguments":json.loads(sys.argv[3])}}))
-' "$2" "$3" "$4")"
+  body="$(python3 "$SMOKE_PY" build-tool-call "$2" "$3" "$4")"
   log "tools/call $3 arguments=$4"
   curl -sN --max-time "$6" -o "$5" -w '%{http_code}' \
     -X POST "$BASE/mcp" \
@@ -207,78 +157,17 @@ call_tool_with_approval_retry() {
 # $1: 候補名（カンマ区切り）, $2: パスとして渡す値, $3: 識別子として渡す値（空可）
 # 標準出力: "ツール名<TAB>arguments JSON"。見つからなければ終了コード1。
 plan_tool_call() {
-  python3 - "$WORKDIR/tools-list.json" "$1" "$2" "$3" <<'PYEOF'
-import json, sys
-data = json.load(open(sys.argv[1]))
-tools = {t.get("name"): t for t in data.get("result", {}).get("tools", [])}
-candidates = [c for c in sys.argv[2].split(",") if c]
-path_value, id_value = sys.argv[3], sys.argv[4]
-name = next((c for c in candidates if c in tools), None)
-if name is None:
-    # 部分一致でも探す（例: BuildProject / XcodeBuildProject）
-    for c in candidates:
-        hit = [n for n in tools if n and c.lower() in n.lower()]
-        if hit:
-            name = sorted(hit, key=len)[0]
-            break
-if name is None:
-    print("available tools:", ", ".join(sorted(n for n in tools if n)), file=sys.stderr)
-    sys.exit(1)
-schema = tools[name].get("inputSchema") or {}
-props = schema.get("properties") or {}
-required = set(schema.get("required") or [])
-print(f"[smoke] tool {name} inputSchema: {json.dumps(schema)[:800]}", file=sys.stderr)
-args = {}
-for key, spec in props.items():
-    lk = key.lower()
-    if "path" in lk or lk in ("workspace", "project", "file", "directory", "folder"):
-        args[key] = path_value
-    elif id_value and ("tab" in lk or "identifier" in lk or lk.endswith("id")):
-        args[key] = id_value
-    elif key in required and isinstance(spec, dict) and spec.get("type") == "boolean":
-        args[key] = True
-    elif key in required and isinstance(spec, dict) and spec.get("enum"):
-        args[key] = spec["enum"][0]
-missing = required - set(args)
-if missing:
-    print(f"[smoke] WARNING: required args not filled for {name}: {sorted(missing)}", file=sys.stderr)
-print(name + "\t" + json.dumps(args))
-PYEOF
+  python3 "$SMOKE_PY" plan-tool-call "$WORKDIR/tools-list.json" "$1" "$2" "$3"
 }
 
 # tools/call応答から識別子らしき値（tabIdentifier等）を拾う。無ければ空。
 extract_identifier() {
-  python3 - "$1" <<'PYEOF'
-import json, re, sys
-text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-m = re.search(r'"(?:tabIdentifier|workspaceIdentifier|identifier)"\s*:\s*"([^"]+)"', text)
-if not m:
-    m = re.search(r'tabIdentifier:\s*([0-9A-Fa-f-]{36})', text)
-print(m.group(1) if m else "")
-PYEOF
+  python3 "$SMOKE_PY" extract-identifier "$1"
 }
 
 # tools/call応答がエラーかどうか。エラーなら終了コード1。
 check_tool_result() {
-  python3 - "$1" <<'PYEOF'
-import json, sys
-last = ""
-for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
-    line = line.strip()
-    if line.startswith("data:") and line[5:].strip():
-        last = line[5:].strip()
-    elif line.startswith("{"):
-        last = line
-try:
-    data = json.loads(last)
-except Exception:
-    print("[smoke] response not parseable", file=sys.stderr); sys.exit(1)
-if "error" in data:
-    print("[smoke] JSON-RPC error:", json.dumps(data["error"])[:500], file=sys.stderr); sys.exit(1)
-result = data.get("result") or {}
-if result.get("isError"):
-    print("[smoke] tool returned isError:", json.dumps(result)[:800], file=sys.stderr); sys.exit(1)
-PYEOF
+  python3 "$SMOKE_PY" check-result "$1"
 }
 
 main() {
@@ -302,26 +191,11 @@ main() {
   code="$(post "$session" '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' "$WORKDIR/tools-list.txt")"
   log "tools/list: HTTP $code"
   extract_json "$WORKDIR/tools-list.txt" > "$WORKDIR/tools-list.json"
-  python3 -c '
-import json, sys
-data = json.load(open(sys.argv[1]))
-tools = data.get("result", {}).get("tools", [])
-print(f"[smoke] tools: {len(tools)}")
-for t in tools:
-    print(" -", t.get("name"))
-' "$WORKDIR/tools-list.json" || { log "tools/list response was not parseable"; cat "$WORKDIR/tools-list.txt"; return 1; }
+  python3 "$SMOKE_PY" list-tools "$WORKDIR/tools-list.json" || { log "tools/list response was not parseable"; cat "$WORKDIR/tools-list.txt"; return 1; }
 
   # 安全な読み取り系ツールを1つ呼ぶ。無ければ警告のみでスキップ。
   local tool
-  tool="$(python3 -c '
-import json, sys
-data = json.load(open(sys.argv[1]))
-names = [t.get("name") for t in data.get("result", {}).get("tools", [])]
-for candidate in ("XcodeListWindows", "XcodeListWorkspaces"):
-    if candidate in names:
-        print(candidate)
-        break
-' "$WORKDIR/tools-list.json")"
+  tool="$(python3 "$SMOKE_PY" pick-readonly-tool "$WORKDIR/tools-list.json")"
   if [ -n "$tool" ]; then
     code="$(call_tool_with_approval_retry "$session" 3 "$tool" '{}' "$WORKDIR/tools-call.txt" 120)"
     log "tools/call $tool: HTTP $code"
