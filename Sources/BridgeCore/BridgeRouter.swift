@@ -8,17 +8,10 @@ import MCP
 /// - `DELETE` とアイドルタイムアウトでセッションを閉じる
 /// - セッションごとに上流を1つ起動するので、1セッションの上流が
 ///   死んでも他セッションには影響しない
+///
+/// セッション状態の遷移は `SessionRegistry` に集約し、ここでは
+/// 非同期処理（初期化、close、監査ログ）だけを行う。
 public actor BridgeRouter {
-    private struct ActiveSession {
-        let id: String
-        let session: BridgeSession
-        var lastUsed: Date
-        /// 処理中のリクエスト数（GETの通知待ちSSE接続は含めない）。
-        var activeRequests: Int
-        /// GETによる通知待ちSSE接続数。セッションの延命には使わない。
-        var notificationStreams: Int
-    }
-
     private let config: BridgeConfig
     private let audit: AuditLog
     /// セッション初期化（上流接続＋初回ツール同期）全体の上限時間。
@@ -26,14 +19,8 @@ public actor BridgeRouter {
     /// 現在時刻の取得。アイドル判定のテストで時間を進められるよう注入可能にする。
     private let now: @Sendable () -> Date
     private let originValidator: BridgeOriginValidator
-    private var sessions: [String: ActiveSession] = [:]
-    /// initialize 処理中（上流起動中）の数。上限判定に含める。
-    private var starting = 0
-    /// initialize 処理中のタスク。shutdown 時にキャンセルして完了を待つ。
-    private var startingTasks: [UUID: Task<MCP.HTTPResponse, Never>] = [:]
+    private var registry = SessionRegistry<BridgeSession>()
     private var reaperTask: Task<Void, Never>?
-    /// shutdown 開始後は新規 initialize を受け付けない。
-    private var shuttingDown = false
 
     public init(config: BridgeConfig, audit: AuditLog, initializationTimeout: Duration = .seconds(60), now: @escaping @Sendable () -> Date = { Date() }) {
         self.config = config
@@ -45,7 +32,7 @@ public actor BridgeRouter {
     }
 
     /// テスト用: 現在のセッション数。
-    var activeSessionCount: Int { sessions.count }
+    var activeSessionCount: Int { registry.count }
 
     public func start() {
         reaperTask = Task { [weak self] in
@@ -57,23 +44,21 @@ public actor BridgeRouter {
     }
 
     public func shutdown() async {
-        shuttingDown = true
-        reaperTask?.cancel()
         // 初期化中の initialize をキャンセルし、完了まで待つ。
         // 待たないと shutdown 完了後にセッションが登録されて残る。
         // 初期化自体にもタイムアウトがあるため、待ちは有界。
-        for task in startingTasks.values {
-            task.cancel()
+        for cancel in registry.beginShutdown() {
+            cancel()
         }
-        while starting > 0 {
+        reaperTask?.cancel()
+        while registry.startingCount > 0 {
             try? await Task.sleep(for: .milliseconds(10))
         }
-        let closing = Array(sessions.values)
-        sessions = [:]
+        let closing = registry.drainSessions()
         // 上流が SIGTERM に応じないと1セッション約5秒かかるため並列に閉じる。
         await withTaskGroup(of: Void.self) { group in
-            for active in closing {
-                group.addTask { await active.session.close(sessionID: active.id) }
+            for entry in closing {
+                group.addTask { await entry.session.close(sessionID: entry.id) }
             }
         }
     }
@@ -85,27 +70,22 @@ public actor BridgeRouter {
         if let sessionID = request.headers.first(where: { $0.key.lowercased() == "mcp-session-id" })?
             .value
         {
-            guard var current = sessions[sessionID] else {
-                return .error(statusCode: 404, .invalidRequest("Session not found"))
-            }
             // GETは通知待ちSSE接続。処理中リクエストとは別に数え、
             // lastUsed も更新しない（通知接続だけではセッションを延命しない）。
+            // Last-Event-ID 付き再接続は結果を受け取りに来ているので延命する。
             let isNotificationStream = request.method == "GET"
-            if isNotificationStream {
-                current.notificationStreams += 1
-                // Last-Event-ID 付き再接続は結果を受け取りに来ているので延命する。
-                if request.headers.keys.contains(where: { $0.lowercased() == "last-event-id" }) {
-                    current.lastUsed = now()
-                }
-            } else {
-                current.lastUsed = now()
-                current.activeRequests += 1
+            let kind: SessionRegistry<BridgeSession>.RequestKind =
+                isNotificationStream
+                ? .notificationStream(
+                    extendIdle: request.headers.keys.contains(where: { $0.lowercased() == "last-event-id" }))
+                : .active
+            guard let session = registry.beginRequest(id: sessionID, kind: kind, now: now()) else {
+                return .error(statusCode: 404, .invalidRequest("Session not found"))
             }
-            sessions[sessionID] = current
-            let response = await current.session.handle(request)
+            let response = await session.handle(request)
             if request.method == "DELETE", response.statusCode == 200 {
-                sessions.removeValue(forKey: sessionID)
-                await current.session.close(sessionID: sessionID)
+                registry.remove(id: sessionID)
+                await session.close(sessionID: sessionID)
                 return response
             }
             return tracked(
@@ -116,7 +96,7 @@ public actor BridgeRouter {
             return .error(
                 statusCode: 400, .invalidRequest("Missing Mcp-Session-Id; send initialize first"))
         }
-        guard !shuttingDown else {
+        guard !registry.isShuttingDown else {
             return .error(statusCode: 503, .internalError("Bridge is shutting down"))
         }
         // 不正な initialize で上流プロセスを起動しないよう、Accept / Content-Type は
@@ -130,19 +110,24 @@ public actor BridgeRouter {
         if let rejection = ContentTypeValidator().validate(request, context: context) {
             return rejection
         }
-        guard sessions.count + starting < config.maxSessions else {
+        switch registry.reserve(maxSessions: config.maxSessions) {
+        case .shuttingDown:
+            return .error(statusCode: 503, .internalError("Bridge is shutting down"))
+        case .limitReached:
             return .error(
                 statusCode: 503,
                 .internalError("Session limit reached (maxSessions: \(config.maxSessions))"))
+        case .reserved:
+            break
         }
 
-        starting += 1
+        // 予約からキャンセル手段の紐付けまでは await がないため、
+        // shutdown が初期化タスクを取りこぼすことはない。
         let taskID = UUID()
         let task = Task { await self.initializeSession(request) }
-        startingTasks[taskID] = task
+        registry.attachStartingCancellation(id: taskID) { task.cancel() }
         let response = await task.value
-        startingTasks.removeValue(forKey: taskID)
-        starting -= 1
+        registry.finishStarting(id: taskID)
         return response
     }
 
@@ -153,14 +138,14 @@ public actor BridgeRouter {
         do {
             session = try await BridgeSession.start(config: config, audit: audit, initializationTimeout: initializationTimeout)
         } catch {
-            if shuttingDown || error is CancellationError {
+            if registry.isShuttingDown || error is CancellationError {
                 return .error(statusCode: 503, .internalError("Bridge is shutting down"))
             }
             await audit.log(event: "session_start_failed", fields: ["error": String(describing: error)])
             return .error(statusCode: 502, .internalError("Upstream connection failed: \(error)"))
         }
 
-        if shuttingDown || Task.isCancelled {
+        if registry.isShuttingDown || Task.isCancelled {
             await session.close()
             return .error(statusCode: 503, .internalError("Bridge is shutting down"))
         }
@@ -172,21 +157,18 @@ public actor BridgeRouter {
         await session.setOnToolFinished { [weak self] in
             await self?.touch(sessionID: id)
         }
-        // await の間に shutdown が始まっていたら登録しない。
+        // await の間に shutdown が始まっていたら登録しない（register が判定する）。
         // ここから登録までは await がないため、shutdown と競合しない。
-        if shuttingDown || Task.isCancelled {
+        guard !Task.isCancelled, registry.register(id: id, session: session, now: now()) else {
             await session.close()
             return .error(statusCode: 503, .internalError("Bridge is shutting down"))
         }
-        sessions[id] = ActiveSession(
-            id: id, session: session, lastUsed: now(), activeRequests: 1,
-            notificationStreams: 0)
         session.setSessionID(id)
         await audit.log(
             event: "session_started",
-            fields: ["session": id, "activeSessions": String(sessions.count)])
-        if shuttingDown {
-            sessions.removeValue(forKey: id)
+            fields: ["session": id, "activeSessions": String(registry.count)])
+        if registry.isShuttingDown {
+            registry.remove(id: id)
             await session.close(sessionID: id)
             return .error(statusCode: 503, .internalError("Bridge is shutting down"))
         }
@@ -218,20 +200,11 @@ public actor BridgeRouter {
 
     /// ツール完了時に lastUsed を更新する。
     private func touch(sessionID: String) {
-        guard var current = sessions[sessionID] else { return }
-        current.lastUsed = now()
-        sessions[sessionID] = current
+        registry.touch(id: sessionID, now: now())
     }
 
     private func finished(sessionID: String, isNotificationStream: Bool) {
-        guard var current = sessions[sessionID] else { return }
-        if isNotificationStream {
-            current.notificationStreams = max(0, current.notificationStreams - 1)
-        } else {
-            current.activeRequests = max(0, current.activeRequests - 1)
-            current.lastUsed = now()
-        }
-        sessions[sessionID] = current
+        registry.finishRequest(id: sessionID, isNotificationStream: isNotificationStream, now: now())
     }
 
     /// 上流プロセスが終了していたらそのセッションだけ解放し、
@@ -240,36 +213,24 @@ public actor BridgeRouter {
     func dropDeadSessionsIfNeeded() async {
         // 削除対象の確定と辞書からの削除は await のない区間で行い、
         // actor再入で状態が変わる余地をなくす。
-        var closing: [ActiveSession] = []
-        for (id, current) in sessions
-        where current.activeRequests == 0 && !current.session.hasRunningToolCalls
-            && !current.session.isUpstreamRunning
-        {
-            closing.append(current)
-            sessions.removeValue(forKey: id)
-        }
-        for active in closing {
-            await audit.log(event: "session_upstream_dead", fields: ["session": active.id])
-            await active.session.close(sessionID: active.id)
+        let closing = registry.extractDeadSessions(
+            hasRunningToolCalls: { $0.hasRunningToolCalls },
+            isUpstreamRunning: { $0.isUpstreamRunning })
+        for entry in closing {
+            await audit.log(event: "session_upstream_dead", fields: ["session": entry.id])
+            await entry.session.close(sessionID: entry.id)
         }
     }
 
     func reapIdle() async {
         await dropDeadSessionsIfNeeded()
-        let currentTime = now()
         // 通知待ちSSE接続だけでは延命しない。判定と削除は await なしで行う。
-        var closing: [ActiveSession] = []
-        for (id, current) in sessions
-        where current.activeRequests == 0
-            && !current.session.hasRunningToolCalls
-            && currentTime.timeIntervalSince(current.lastUsed) > TimeInterval(config.idleTimeoutSeconds)
-        {
-            closing.append(current)
-            sessions.removeValue(forKey: id)
-        }
-        for active in closing {
-            await audit.log(event: "session_idle_timeout", fields: ["session": active.id])
-            await active.session.close(sessionID: active.id)
+        let closing = registry.extractIdleSessions(
+            now: now(), idleTimeout: TimeInterval(config.idleTimeoutSeconds),
+            hasRunningToolCalls: { $0.hasRunningToolCalls })
+        for entry in closing {
+            await audit.log(event: "session_idle_timeout", fields: ["session": entry.id])
+            await entry.session.close(sessionID: entry.id)
         }
     }
 }
