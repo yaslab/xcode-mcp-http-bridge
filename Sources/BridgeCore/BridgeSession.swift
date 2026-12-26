@@ -13,6 +13,7 @@ public actor BridgeSession {
   private var registeredTools: [String: Tool] = [:]
   private var syncing = false
   private var syncPending = false
+  private var syncWaiters: [CheckedContinuation<Void, Never>] = []
   private var closed = false
 
   /// 上流の生存状態。`upstream` は不変で内部はロックで守られるため、
@@ -54,8 +55,10 @@ public actor BridgeSession {
       toolFilter: config.toolFilter, audit: audit
     )
     do {
-      try await session.syncTools()
+      // 変更通知を取りこぼさないよう、ハンドラー登録を初回同期より先に行う。
+      // 通知側が先に同期を始めた場合、syncTools() はその完了まで待つ。
       await session.observeToolListChanges()
+      try await session.syncTools()
       try await server.start(transport: transport)
     } catch {
       await upstream.close()
@@ -67,13 +70,21 @@ public actor BridgeSession {
   /// 上流の tools/list を全ページ取得し、HTTP側の登録を同期する。
   /// 追加・置換はSDKが list_changed 通知を送る。消えたツールは登録解除する。
   func syncTools() async throws {
-    // list_changed が連続しても同期を重ねない。実行中なら完了後にもう一度だけ回す。
+    // list_changed が連続しても同期を重ねない。実行中なら、完了後にもう一度
+    // 回すよう予約し、その同期（再実行分を含む）の完了まで待つ。
+    // 初回同期が通知側の同期と競合しても、完了を待ってから進める。
     if syncing {
       syncPending = true
+      await withCheckedContinuation { syncWaiters.append($0) }
       return
     }
     syncing = true
-    defer { syncing = false }
+    defer {
+      syncing = false
+      let waiters = syncWaiters
+      syncWaiters = []
+      for waiter in waiters { waiter.resume() }
+    }
     repeat {
       syncPending = false
       try await syncToolsOnce()

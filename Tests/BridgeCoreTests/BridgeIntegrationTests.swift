@@ -464,4 +464,30 @@ final class BridgeIntegrationTests: XCTestCase {
     let body = try await callEcho(router, sessionID: sessionID)
     XCTAssertTrue(body.contains("/workspaces/foo/App.xcodeproj"), body)
   }
+
+  func testDynamicToolAppearsAfterListChanged() async throws {
+    let router = try makeRouter()
+    await router.start()
+    defer { Task { await router.shutdown() } }
+
+    let sessionID = try await openSession(router)
+    let addResponse = await post(
+      router,
+      body:
+        #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_dynamic_tool","arguments":{}}}"#,
+      sessionID: sessionID
+    )
+    XCTAssertEqual(addResponse.statusCode, 200)
+    _ = try await Self.collectMessages(addResponse)
+    // list_changed 通知による再同期を待つ。
+    try await Task.sleep(for: .milliseconds(500))
+
+    let listResponse = await post(
+      router,
+      body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
+      sessionID: sessionID
+    )
+    let listBody = try await Self.collectMessages(listResponse).joined(separator: "\n")
+    XCTAssertTrue(listBody.contains("dynamic_tool"), listBody)
+  }
 }
