@@ -11,7 +11,7 @@ permissions:
 jobs:
   build-and-test:
     # macOS 15以降がSDK要件。Xcode同梱のSwiftを使う。
-    runs-on: macos-15
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v6
 
