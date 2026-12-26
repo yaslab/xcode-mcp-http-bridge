@@ -41,15 +41,42 @@ public struct PathMapping: Codable, Sendable, Equatable {
 /// 制限: 空白を含むディレクトリ名は曖昧なため、`/Users/me/foo bar/x` の
 /// ようなパスは `/Users/me/foo` のマッピングで途中まで変換される。
 public struct PathMapper: Sendable {
-    private let mappings: [PathMapping]
+    /// 変換ルール1件。境界プレフィックスまで初期化時に構築しておく。
+    private struct Rule: Sendable {
+        let from: String
+        let to: String
+        /// 全体一致でない場合に要求するプレフィックス。
+        /// ルート "/" は全ての絶対パスのプレフィックスとして扱う。
+        let boundaryPrefix: String
+
+        init(from: String, to: String) {
+            self.from = from
+            self.to = to
+            self.boundaryPrefix = from == "/" ? "/" : from + "/"
+        }
+    }
+
+    /// コンテナ側 → Mac側。`from` の長い順（最長一致）。
+    private let toHostRules: [Rule]
+    /// Mac側 → コンテナ側。`from`（マッピングの `to`）の長い順（最長一致）。
+    /// テキスト中の埋め込みパス変換でも同じ表を使う。
+    private let toContainerRules: [Rule]
     private let textMappingDisabledTools: [ToolNamePattern]
 
     public init(mappings: [PathMapping], disableResultTextPathMappingTools: [String] = []) {
-        self.mappings = mappings.sorted { $0.from.count > $1.from.count }
+        // 双方向の変換テーブルを初期化時に構築・ソートしておく。
+        // 同じ長さ同士の順序（安定ソート）も従来どおりになるよう、
+        // まず from の長い順に並べ、その並びから逆方向を導く。
+        let sorted = mappings.sorted { $0.from.count > $1.from.count }
+        self.toHostRules = sorted.map { Rule(from: $0.from, to: $0.to) }
+        self.toContainerRules =
+            sorted
+            .map { Rule(from: $0.to, to: $0.from) }
+            .sorted { $0.from.count > $1.from.count }
         self.textMappingDisabledTools = [ToolNamePattern](disableResultTextPathMappingTools)
     }
 
-    public var isEmpty: Bool { mappings.isEmpty }
+    public var isEmpty: Bool { toHostRules.isEmpty }
 
     private func isTextMappingDisabled(toolName: String?) -> Bool {
         guard let toolName else { return false }
@@ -58,35 +85,33 @@ public struct PathMapper: Sendable {
 
     /// コンテナ側 → Mac側（ツール引数用）。全体一致と file:// URI のみ。
     public func mapToHost(_ string: String) -> String {
-        let pairs = mappings.map { ($0.from, $0.to) }
-        if let mapped = mapFileURI(string, pairs: pairs) { return mapped }
-        return rewrite(string, pairs: pairs)
+        guard !isEmpty else { return string }
+        if let mapped = mapFileURI(string, rules: toHostRules) { return mapped }
+        return rewrite(string, rules: toHostRules)
     }
 
     /// Mac側 → コンテナ側。全体一致と file:// URI のみ。
     public func mapToContainer(_ string: String) -> String {
-        let pairs = mappings.map { ($0.to, $0.from) }.sorted { $0.0.count > $1.0.count }
-        if let mapped = mapFileURI(string, pairs: pairs) { return mapped }
-        return rewrite(string, pairs: pairs)
+        guard !isEmpty else { return string }
+        if let mapped = mapFileURI(string, rules: toContainerRules) { return mapped }
+        return rewrite(string, rules: toContainerRules)
     }
 
-    private func mapFileURI(_ string: String, pairs: [(String, String)]) -> String? {
+    private func mapFileURI(_ string: String, rules: [Rule]) -> String? {
         guard string.hasPrefix("file://") else { return nil }
         let rest = String(string.dropFirst("file://".count))
         // file:///path のみ変換する。host がある場合は変換しない。
         guard rest.hasPrefix("/") else { return string }
         // パーセントエンコーディングは解釈せず、そのままプレフィックス照合する。
-        return "file://" + rewrite(rest, pairs: pairs)
+        return "file://" + rewrite(rest, rules: rules)
     }
 
-    private func rewrite(_ string: String, pairs: [(String, String)]) -> String {
-        for (from, to) in pairs {
-            if string == from { return to }
-            // ルート "/" は全ての絶対パスのプレフィックスとして扱う。
-            let prefix = from == "/" ? "/" : from + "/"
-            if string.hasPrefix(prefix) {
-                let rest = from == "/" ? string : String(string.dropFirst(from.count))
-                return to == "/" ? rest : to + rest
+    private func rewrite(_ string: String, rules: [Rule]) -> String {
+        for rule in rules {
+            if string == rule.from { return rule.to }
+            if string.hasPrefix(rule.boundaryPrefix) {
+                let rest = rule.from == "/" ? string : String(string.dropFirst(rule.from.count))
+                return rule.to == "/" ? rest : rule.to + rest
             }
         }
         return string
@@ -94,11 +119,13 @@ public struct PathMapper: Sendable {
 
     /// Value 中の全文字列を再帰的に書き換える（引数用、全体一致のみ）。
     public func mapValueToHost(_ value: Value) -> Value {
-        mapValue(value, transform: mapToHost)
+        guard !isEmpty else { return value }
+        return mapValue(value, transform: mapToHost)
     }
 
     public func mapValueToContainer(_ value: Value) -> Value {
-        mapValue(value, transform: mapToContainer)
+        guard !isEmpty else { return value }
+        return mapValue(value, transform: mapToContainer)
     }
 
     private func mapValue(_ value: Value, transform: (String) -> String) -> Value {
@@ -187,22 +214,23 @@ public struct PathMapper: Sendable {
 
     /// テキスト中に埋め込まれたパスも置き換える（Mac側 → コンテナ側）。
     public func mapTextToContainer(_ text: String) -> String {
-        mapText(text, pairs: mappings.map { ($0.to, $0.from) })
+        guard !isEmpty else { return text }
+        return mapText(text, rules: toContainerRules)
     }
 
     /// 元の文字列を一度だけ走査し、各位置で最長一致を適用する。
     /// 変換済みの部分は再評価しないため連鎖変換されない。
     /// 一致位置の直前がパス構成文字の場合（`/private/tmp/app` 中の
     /// `/tmp/app` など）は、より長いパスの途中なので置き換えない。
-    private func mapText(_ text: String, pairs: [(String, String)]) -> String {
-        let sorted = pairs.sorted(by: { $0.0.count > $1.0.count })
+    private func mapText(_ text: String, rules: [Rule]) -> String {
         var result = ""
         var index = text.startIndex
         var previous: Character?
         while index < text.endIndex {
             let rest = text[index...]
             var matched = false
-            for (from, to) in sorted where !from.isEmpty && rest.hasPrefix(from) {
+            for rule in rules where !rule.from.isEmpty && rest.hasPrefix(rule.from) {
+                let (from, to) = (rule.from, rule.to)
                 if let previous, Self.isPathConstituent(previous) { continue }
                 let after = rest.dropFirst(from.count)
                 if from == "/" {
