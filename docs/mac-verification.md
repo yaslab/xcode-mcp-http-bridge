@@ -197,7 +197,7 @@ pgrep -fl mcpbridge
 
 ## 8. 確認結果の記録
 
-確認できたら、次を design.md の未検証事項から消し込む。
+確認できたら、次を docs/design.md の未検証事項から消し込む。
 
 - [ ] ヘッドレスモードで initialize → tools/list → tools/call が通る
 - [ ] 署名のみ（公証なし）で `approve --always` が通る

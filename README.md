@@ -2,7 +2,7 @@
 
 XcodeのMCP（`xcrun mcpbridge`、stdio方式）を、Streamable HTTPで呼べるようにするブリッジ。
 Xcode MCPはヘッドレスモード（Xcode 27系 `xcrun mcp-server`）を前提とし、Xcodeのウィンドウは開かない。
-将来、dev container内のエージェントから呼び出すことを想定している。設計の詳細は [design.md](design.md) を参照。
+将来、dev container内のエージェントから呼び出すことを想定している。設計の詳細は [docs/design.md](docs/design.md) を参照。
 
 ## 構成
 
