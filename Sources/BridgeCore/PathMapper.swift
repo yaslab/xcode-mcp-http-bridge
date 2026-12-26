@@ -58,8 +58,11 @@ public struct PathMapper: Sendable {
             if string == from {
                 return to
             }
-            if string.hasPrefix(from + "/") {
-                return to + String(string.dropFirst(from.count))
+            // ルート "/" は全ての絶対パスのプレフィックスとして扱う。
+            let prefix = from == "/" ? "/" : from + "/"
+            if string.hasPrefix(prefix) {
+                let rest = from == "/" ? string : String(string.dropFirst(from.count))
+                return to == "/" ? rest : to + rest
             }
         }
         return string
@@ -105,12 +108,30 @@ public struct PathMapper: Sendable {
         return result
     }
 
-    /// テキスト中に埋め込まれたパスも置き換える（単純な部分文字列置換）。
+    /// テキスト中に埋め込まれたパスも置き換える。
+    /// プレフィックスの直後がパス区切りか終端・非パス文字の場合だけ置き換え、
+    /// `/Users/me/foobar` のような部分一致の誤爆を避ける。
     private func mapTextToContainer(_ text: String) -> String {
         var text = text
         for mapping in mappings.sorted(by: { $0.to.count > $1.to.count }) {
-            text = text.replacingOccurrences(of: mapping.to, with: mapping.from)
+            text = Self.replacePathPrefix(in: text, from: mapping.to, to: mapping.from)
         }
         return text
+    }
+
+    static func replacePathPrefix(in text: String, from: String, to: String) -> String {
+        guard !from.isEmpty else { return text }
+        var result = ""
+        var rest = Substring(text)
+        while let range = rest.range(of: from) {
+            let after = rest[range.upperBound...]
+            let boundaryOK = after.isEmpty || after.first == "/"
+                || !(after.first!.isLetter || after.first!.isNumber || after.first == "_" || after.first == "-" || after.first == ".")
+            result += rest[..<range.lowerBound]
+            result += boundaryOK ? to : from
+            rest = after
+        }
+        result += rest
+        return result
     }
 }

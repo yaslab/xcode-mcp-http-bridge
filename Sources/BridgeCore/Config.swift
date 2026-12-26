@@ -65,6 +65,25 @@ public struct BridgeConfig: Codable, Sendable {
         guard !upstreamCommand.isEmpty else {
             throw ConfigError.emptyUpstreamCommand
         }
+        guard upstreamCommand[0].hasPrefix("/") else {
+            throw ConfigError.upstreamCommandNotAbsolute(upstreamCommand[0])
+        }
+        guard idleTimeoutSeconds > 0 else {
+            throw ConfigError.invalidIdleTimeout(idleTimeoutSeconds)
+        }
+        var seenFrom: Set<String> = []
+        var seenTo: Set<String> = []
+        for mapping in pathMappings {
+            guard mapping.from.hasPrefix("/"), mapping.to.hasPrefix("/") else {
+                throw ConfigError.pathMappingNotAbsolute(mapping.from, mapping.to)
+            }
+            guard seenFrom.insert(mapping.from).inserted else {
+                throw ConfigError.duplicatePathMapping(mapping.from)
+            }
+            guard seenTo.insert(mapping.to).inserted else {
+                throw ConfigError.duplicatePathMapping(mapping.to)
+            }
+        }
     }
 }
 
@@ -72,6 +91,10 @@ public enum ConfigError: Error, CustomStringConvertible {
     case nonLoopbackHost(String)
     case invalidPort(Int)
     case emptyUpstreamCommand
+    case upstreamCommandNotAbsolute(String)
+    case invalidIdleTimeout(Int)
+    case pathMappingNotAbsolute(String, String)
+    case duplicatePathMapping(String)
 
     public var description: String {
         switch self {
@@ -81,6 +104,14 @@ public enum ConfigError: Error, CustomStringConvertible {
             return "port が範囲外です: \(port)"
         case .emptyUpstreamCommand:
             return "upstreamCommand が空です"
+        case .upstreamCommandNotAbsolute(let command):
+            return "upstreamCommand の先頭は絶対パスで指定してください: \(command)"
+        case .invalidIdleTimeout(let seconds):
+            return "idleTimeoutSeconds は正の値で指定してください: \(seconds)"
+        case .pathMappingNotAbsolute(let from, let to):
+            return "pathMappings は絶対パスで指定してください: \(from) -> \(to)"
+        case .duplicatePathMapping(let path):
+            return "pathMappings に重複があります: \(path)"
         }
     }
 }

@@ -48,6 +48,17 @@ await server.addTool(
     return .text("added")
 }
 
+await server.addTool(
+    Tool(
+        name: "die",
+        description: "Exits the mock server process",
+        inputSchema: ["type": "object", "properties": [:]]
+    )
+) { _, _ in
+    // 上流が突然落ちた場合のブリッジの挙動をテストするため、即座に終了する。
+    exit(0)
+}
+
 try await server.start(transport: StdioTransport())
 do {
     try await server.waitUntilFinished()

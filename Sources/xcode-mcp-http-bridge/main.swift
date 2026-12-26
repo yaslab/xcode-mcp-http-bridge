@@ -111,5 +111,10 @@ await audit.log(
     event: "bridge_started",
     fields: ["host": config.host, "port": String(config.port)]
 )
-try await app.runService()
+do {
+    try await app.runService()
+} catch {
+    await bridgeRouter.shutdown()
+    throw error
+}
 await bridgeRouter.shutdown()

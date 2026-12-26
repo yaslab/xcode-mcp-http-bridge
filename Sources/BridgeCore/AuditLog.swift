@@ -9,8 +9,10 @@ public actor AuditLog {
     public init(path: String?) {
         if let path {
             let url = URL(fileURLWithPath: path)
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             if !FileManager.default.fileExists(atPath: path) {
-                FileManager.default.createFile(atPath: path, contents: nil)
+                _ = FileManager.default.createFile(atPath: path, contents: nil)
             }
             fileHandle = try? FileHandle(forWritingTo: url)
             _ = try? fileHandle?.seekToEnd()

@@ -9,6 +9,12 @@ public actor BridgeSession {
     private let mapper: PathMapper
     private let audit: AuditLog
     private var registrations: [String: Server.ToolRegistration] = [:]
+    private var registeredTools: [String: Tool] = [:]
+    private var syncing = false
+    private var syncPending = false
+    private var closed = false
+
+    public var isUpstreamRunning: Bool { upstream.isRunning }
 
     private init(
         server: Server,
@@ -56,6 +62,20 @@ public actor BridgeSession {
     /// 上流の tools/list を全ページ取得し、HTTP側の登録を同期する。
     /// 追加・置換はSDKが list_changed 通知を送る。消えたツールは登録解除する。
     func syncTools() async throws {
+        // list_changed が連続しても同期を重ねない。実行中なら完了後にもう一度だけ回す。
+        if syncing {
+            syncPending = true
+            return
+        }
+        syncing = true
+        defer { syncing = false }
+        repeat {
+            syncPending = false
+            try await syncToolsOnce()
+        } while syncPending
+    }
+
+    private func syncToolsOnce() async throws {
         var tools: [Tool] = []
         var cursor: String? = nil
         repeat {
@@ -68,13 +88,15 @@ public actor BridgeSession {
         for (name, registration) in registrations where !currentNames.contains(name) {
             await registration.remove()
             registrations.removeValue(forKey: name)
+            registeredTools.removeValue(forKey: name)
         }
 
-        for tool in tools {
+        for tool in tools where registeredTools[tool.name] != tool {
             let upstream = self.upstream
             let mapper = self.mapper
             let audit = self.audit
             let toolName = tool.name
+            registeredTools[toolName] = tool
             registrations[toolName] = await server.addTool(tool) { arguments, _ in
                 let mappedArguments = arguments.mapValues { mapper.mapValueToHost($0) }
                 let started = Date()
@@ -96,6 +118,17 @@ public actor BridgeSession {
                         ]
                     )
                     return mapper.mapResultToContainer(result)
+                } catch is CancellationError {
+                    // HTTP側のキャンセルはSDKクライアントが notifications/cancelled
+                    // として上流へ伝える。ここでは記録だけしてそのまま投げる。
+                    await audit.log(
+                        event: "tool_cancelled",
+                        fields: [
+                            "tool": toolName,
+                            "durationMs": String(Int(Date().timeIntervalSince(started) * 1000)),
+                        ]
+                    )
+                    throw CancellationError()
                 } catch {
                     await audit.log(
                         event: "tool_error",
@@ -128,6 +161,8 @@ public actor BridgeSession {
     }
 
     public func close() async {
+        guard !closed else { return }
+        closed = true
         await server.stop()
         await upstream.close()
         await audit.log(event: "session_closed")

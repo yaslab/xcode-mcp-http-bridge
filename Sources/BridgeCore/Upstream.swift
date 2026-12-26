@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+    import Darwin
+#elseif canImport(Glibc)
+    import Glibc
+#endif
 import MCP
 #if canImport(System)
     import System
@@ -16,7 +21,8 @@ public final class UpstreamConnection: @unchecked Sendable {
     private let toUpstream: Pipe
     private let fromUpstream: Pipe
     private let stderrPipe: Pipe
-    private var stderrTask: Task<Void, Never>?
+    private let lock = NSLock()
+    private var closed = false
 
     private init(client: Client, process: Process, toUpstream: Pipe, fromUpstream: Pipe, stderrPipe: Pipe) {
         self.client = client
@@ -35,11 +41,9 @@ public final class UpstreamConnection: @unchecked Sendable {
         process.executableURL = URL(fileURLWithPath: command[0])
         process.arguments = Array(command.dropFirst())
 
+        // 親プロセスの環境変数を引き継ぐため、passthroughEnvironmentKeys は
+        // そのまま上流へ渡る。設定側の upstreamEnvironment が優先される。
         var environment = ProcessInfo.processInfo.environment
-        for key in passthroughEnvironmentKeys {
-            // 親プロセスの値をそのまま引き継ぐ（environment に既に含まれる）。
-            _ = key
-        }
         for (key, value) in config.upstreamEnvironment {
             environment[key] = value
         }
@@ -72,7 +76,16 @@ public final class UpstreamConnection: @unchecked Sendable {
         connection.startDrainingStderr(audit: audit)
 
         do {
-            _ = try await client.connect(transport: transport)
+            // 上流が応答しないまま initialize が無期限に待つのを防ぐ。
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask { _ = try await client.connect(transport: transport) }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(60))
+                    throw UpstreamError.connectTimeout
+                }
+                try await group.next()
+                group.cancelAll()
+            }
         } catch {
             await connection.close()
             throw error
@@ -81,28 +94,91 @@ public final class UpstreamConnection: @unchecked Sendable {
     }
 
     private func startDrainingStderr(audit: AuditLog) {
+        // FileHandle.bytes はLinuxに無いため readabilityHandler で読む。
+        // 行単位に区切って監査ログへ流し、パイプ詰まりで子を止めない。
         let handle = stderrPipe.fileHandleForReading
-        stderrTask = Task.detached {
-            while true {
-                let data = handle.availableData
-                if data.isEmpty { break }
-                if let text = String(data: data, encoding: .utf8) {
-                    for line in text.split(separator: "\n") where !line.isEmpty {
-                        await audit.log(event: "upstream_stderr", fields: ["line": String(line)])
-                    }
+        let buffer = StderrBuffer()
+        handle.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                if let line = buffer.flush() {
+                    Task { await audit.log(event: "upstream_stderr", fields: ["line": line]) }
                 }
+                return
+            }
+            for line in buffer.append(data) {
+                Task { await audit.log(event: "upstream_stderr", fields: ["line": line]) }
             }
         }
     }
 
     public var isRunning: Bool { process.isRunning }
 
+    /// 冪等。disconnect → stdinを閉じる → SIGTERM → 猶予後にSIGKILL、の順で
+    /// 子プロセスを確実に終わらせ、ゾンビを残さない。
     public func close() async {
+        let firstClose = lock.withLock {
+            if closed { return false }
+            closed = true
+            return true
+        }
+        guard firstClose else { return }
+
         await client.disconnect()
         try? toUpstream.fileHandleForWriting.close()
         if process.isRunning {
             process.terminate()
+            for _ in 0..<50 where process.isRunning {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
         }
-        stderrTask?.cancel()
+        process.waitUntilExit()
+        try? fromUpstream.fileHandleForReading.close()
+        try? stderrPipe.fileHandleForReading.close()
+    }
+}
+
+public enum UpstreamError: Error, CustomStringConvertible {
+    case connectTimeout
+
+    public var description: String {
+        switch self {
+        case .connectTimeout:
+            return "上流への接続がタイムアウトしました（60秒）"
+        }
+    }
+}
+
+
+/// stderr の行バッファ。readabilityHandler は任意のキューから呼ばれるためロックで守る。
+private final class StderrBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func append(_ chunk: Data) -> [String] {
+        lock.withLock {
+            data.append(chunk)
+            var lines: [String] = []
+            while let index = data.firstIndex(of: 0x0A) {
+                let line = data[..<index]
+                if !line.isEmpty {
+                    lines.append(String(decoding: line, as: UTF8.self))
+                }
+                data.removeSubrange(...index)
+            }
+            return lines
+        }
+    }
+
+    func flush() -> String? {
+        lock.withLock {
+            guard !data.isEmpty else { return nil }
+            defer { data.removeAll() }
+            return String(decoding: data, as: UTF8.self)
+        }
     }
 }

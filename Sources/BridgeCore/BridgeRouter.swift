@@ -43,6 +43,7 @@ public actor BridgeRouter {
     }
 
     public func handle(_ request: MCP.HTTPRequest) async -> MCP.HTTPResponse {
+        await dropDeadSessionIfNeeded()
         if let sessionID = request.headers.first(where: { $0.key.lowercased() == "mcp-session-id" })?.value {
             guard var current = active, current.id == sessionID else {
                 return .error(statusCode: 404, .invalidRequest("Session not found"))
@@ -123,7 +124,19 @@ public actor BridgeRouter {
         active = current
     }
 
+    /// 上流プロセスが終了していたらセッションを解放し、次の initialize を受け付ける。
+    /// 実行中のリクエストがある間は、その完了（エラー応答）を待つ。
+    private func dropDeadSessionIfNeeded() async {
+        guard let current = active, current.inFlight == 0,
+            await !current.session.isUpstreamRunning
+        else { return }
+        active = nil
+        await audit.log(event: "session_upstream_dead", fields: ["session": current.id])
+        await current.session.close()
+    }
+
     private func reapIdle() async {
+        await dropDeadSessionIfNeeded()
         guard let current = active, current.inFlight == 0,
             Date().timeIntervalSince(current.lastUsed) > TimeInterval(config.idleTimeoutSeconds)
         else { return }

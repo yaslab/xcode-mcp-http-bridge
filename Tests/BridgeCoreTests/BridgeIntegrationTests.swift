@@ -49,7 +49,7 @@ final class BridgeIntegrationTests: XCTestCase {
     }
 
     /// SSEストリーム応答から JSON-RPC メッセージ本文を取り出す。
-    private func collectMessages(_ response: MCP.HTTPResponse) async throws -> [String] {
+    private static func collectMessages(_ response: MCP.HTTPResponse) async throws -> [String] {
         switch response.body {
         case .empty:
             return []
@@ -86,7 +86,7 @@ final class BridgeIntegrationTests: XCTestCase {
         )
         XCTAssertEqual(initResponse.statusCode, 200)
         let sessionID = try XCTUnwrap(initResponse.headers[HTTPHeaderName.sessionID])
-        let initMessages = try await collectMessages(initResponse)
+        let initMessages = try await Self.collectMessages(initResponse)
         XCTAssertTrue(initMessages.contains { $0.contains("xcode-mcp-http-bridge") }, "\(initMessages)")
 
         // 2つ目の initialize は拒否される
@@ -111,7 +111,7 @@ final class BridgeIntegrationTests: XCTestCase {
             sessionID: sessionID
         )
         XCTAssertEqual(listResponse.statusCode, 200)
-        let listMessages = try await collectMessages(listResponse)
+        let listMessages = try await Self.collectMessages(listResponse)
         XCTAssertTrue(listMessages.contains { $0.contains("echo_path") }, "\(listMessages)")
 
         // tools/call（パスが Mac側へ書き換わり、結果はコンテナ側へ戻る）
@@ -121,7 +121,7 @@ final class BridgeIntegrationTests: XCTestCase {
             sessionID: sessionID
         )
         XCTAssertEqual(callResponse.statusCode, 200)
-        let callMessages = try await collectMessages(callResponse)
+        let callMessages = try await Self.collectMessages(callResponse)
         let callBody = callMessages.joined(separator: "\n")
         XCTAssertTrue(callBody.contains("/workspaces/foo/App.xcodeproj"), callBody)
         XCTAssertFalse(callBody.contains("/Users/me/foo"), callBody)
@@ -135,6 +135,48 @@ final class BridgeIntegrationTests: XCTestCase {
             )
         )
         XCTAssertEqual(deleteResponse.statusCode, 200)
+    }
+
+    func testUpstreamDeathFreesSession() async throws {
+        let router = try makeRouter()
+        await router.start()
+        defer { Task { await router.shutdown() } }
+
+        let initBody = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
+        let initResponse = await post(router, body: initBody)
+        let sessionID = try XCTUnwrap(initResponse.headers[HTTPHeaderName.sessionID])
+        _ = try await Self.collectMessages(initResponse)
+        _ = await post(
+            router,
+            body: #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            sessionID: sessionID
+        )
+
+        // 上流を落とす。応答がエラーでもストリームが閉じなくてもよいので、
+        // 一定時間だけ待って打ち切る。
+        let dieResponse = await post(
+            router,
+            body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"die","arguments":{}}}"#,
+            sessionID: sessionID
+        )
+        _ = await withTaskGroup(of: [String].self) { group in
+            group.addTask { (try? await Self.collectMessages(dieResponse)) ?? [] }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(3))
+                return []
+            }
+            let first = await group.next() ?? []
+            group.cancelAll()
+            return first
+        }
+        try await Task.sleep(for: .milliseconds(500))
+
+        // 次の initialize が 503 にならず、新しいセッションを作れること。
+        let secondInit = await post(router, body: initBody)
+        XCTAssertEqual(secondInit.statusCode, 200)
+        let secondID = try XCTUnwrap(secondInit.headers[HTTPHeaderName.sessionID])
+        XCTAssertNotEqual(secondID, sessionID)
+        _ = try await Self.collectMessages(secondInit)
     }
 
     func testOriginRejected() async throws {
