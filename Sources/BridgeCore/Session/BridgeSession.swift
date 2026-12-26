@@ -110,9 +110,17 @@ public actor BridgeSession {
 
     /// tools/call で許可されていないツール名とリクエストIDを取り出す。
     private static func deniedToolCall(_ body: Data?, filter: ToolFilter) -> (name: String, id: MCP.ID?)? {
-        guard let body,
-            let message = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-            message["method"] as? String == "tools/call",
+        // JSON として読めない本文は対象外。エラー応答自体は後段の
+        // トランスポートが返すため、ここでは判定だけ行う。
+        guard let body else { return nil }
+        let message: [String: Any]
+        do {
+            guard let parsed = try JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
+            message = parsed
+        } catch {
+            return nil
+        }
+        guard message["method"] as? String == "tools/call",
             let params = message["params"] as? [String: Any],
             let name = params["name"] as? String,
             !filter.isAllowed(name)

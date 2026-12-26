@@ -156,9 +156,11 @@ public final class UpstreamConnection: Sendable {
         guard firstClose else { return }
 
         await client.disconnect()
+        // 終了処理中の fd close 失敗（既に閉じている等）は結果に影響しないため無視してよい。
         try? toUpstreamWrite.close()
         runTask.cancel()
         await runTask.value
+        // 同上。終了処理中の close 失敗は結果に影響しない。
         try? fromUpstreamRead.close()
         // stderrRead は読み取りスレッドが所有し、終了時に閉じる。
     }

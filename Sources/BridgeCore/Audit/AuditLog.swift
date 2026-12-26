@@ -55,6 +55,8 @@ public actor AuditLog {
         var record = fields.mapValues(Self.truncate)
         record["ts"] = formatter.string(from: Date())
         record["event"] = event
+        // [String: String] の JSON 化は失敗しえない（非有限の数値などを含まない）ため、
+        // 万一失敗してもこの1件を落とすだけで問題ない。
         guard let data = try? encoder.encode(record) else { return }
         sink.write(data + Data("\n".utf8))
     }

@@ -84,7 +84,12 @@ await server.addTool(
 
 let environment = ProcessInfo.processInfo.environment
 if let pidFile = environment["MOCK_PID_FILE"] {
-    try? String(ProcessInfo.processInfo.processIdentifier).write(toFile: pidFile, atomically: true, encoding: .utf8)
+    do {
+        try String(ProcessInfo.processInfo.processIdentifier).write(toFile: pidFile, atomically: true, encoding: .utf8)
+    } catch {
+        // テスト側が pid を確認できなくなるため、失敗を標準エラーに残す。
+        FileHandle.standardError.write(Data("警告: pidファイルを書けません: \(pidFile): \(error)\n".utf8))
+    }
 }
 
 if environment["MOCK_FAIL_LIST_TOOLS"] == "1"

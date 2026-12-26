@@ -57,6 +57,7 @@ enum StderrDrainer {
                 forwarder.yield(line)
             }
             forwarder.finish()
+            // 読み取り終了後の fd close 失敗は結果に影響しないため無視してよい。
             try? fd.close()
         }
         thread.name = "\(BridgeInfo.name).stderr"

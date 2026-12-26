@@ -108,13 +108,28 @@ final class ToolInvoker: Sendable {
     private func forwardProgress(_ params: ProgressNotification.Parameters) async {
         guard let context = progressContexts.withLock({ $0[params.progressToken] }) else { return }
         let message = params.message.map { mapper.mapTextToContainer($0) }
-        try? await context.reportProgress(params.progress, total: params.total, message: message)
+        do {
+            try await context.reportProgress(params.progress, total: params.total, message: message)
+        } catch {
+            // 下流が切断していると進捗は届かない。ツール実行自体は止めず、
+            // 届かなかった事実だけ監査ログに残す。
+            var fields = ["error": String(describing: error)]
+            if let sessionID { fields["session"] = sessionID }
+            await audit.log(event: "progress_forward_failed", fields: fields)
+        }
     }
 
     private static func jsonString(_ arguments: [String: Value]) -> String {
-        guard let data = try? JSONEncoder().encode(arguments),
-            let string = String(data: data, encoding: .utf8)
-        else { return "{}" }
-        return string
+        // 非有限の数値など JSON 化できない値が混ざる場合がある。
+        // 空オブジェクトでごまかさず、失敗した事実を監査ログに残す。
+        do {
+            let data = try JSONEncoder().encode(arguments)
+            guard let string = String(data: data, encoding: .utf8) else {
+                return "<arguments are not valid UTF-8 JSON>"
+            }
+            return string
+        } catch {
+            return "<arguments encode failed: \(error)>"
+        }
     }
 }

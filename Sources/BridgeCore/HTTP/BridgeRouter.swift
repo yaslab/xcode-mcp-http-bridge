@@ -45,7 +45,13 @@ public actor BridgeRouter {
     public func start() {
         reaperTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(30))
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                } catch {
+                    // キャンセルで起こされた場合は回収せずに終了する。
+                    // sleep が投げるのは CancellationError のみ。
+                    break
+                }
                 await self?.reapIdle()
             }
         }
@@ -199,9 +205,16 @@ public actor BridgeRouter {
     }
 
     private static func isInitialize(_ body: Data?) -> Bool {
-        guard let body,
-            let message = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
-        else { return false }
+        // JSON として読めない本文は initialize ではない。エラー応答自体は
+        // 後段のトランスポートが返すため、ここでは判定だけ行う。
+        guard let body else { return false }
+        let message: [String: Any]
+        do {
+            guard let parsed = try JSONSerialization.jsonObject(with: body) as? [String: Any] else { return false }
+            message = parsed
+        } catch {
+            return false
+        }
         return message["method"] as? String == "initialize"
     }
 
