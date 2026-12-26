@@ -13,8 +13,15 @@ public actor BridgeRouter {
     let id: String
     let session: BridgeSession
     var lastUsed: Date
-    var inFlight: Int
+    /// 処理中のリクエスト数（GETの通知待ちSSE接続は含めない）。
+    var activeRequests: Int
+    /// GETによる通知待ちSSE接続数。セッションの延命には使わない。
+    var notificationStreams: Int
   }
+
+  /// SSE転送バッファの上限（チャンク数）。超過したらメッセージを
+  /// 黙って落とさず、ストリームをエラーで明示的に終了する。
+  static let streamBufferLimit = 1024
 
   private let config: BridgeConfig
   private let audit: AuditLog
@@ -63,8 +70,15 @@ public actor BridgeRouter {
       guard var current = sessions[sessionID] else {
         return .error(statusCode: 404, .invalidRequest("Session not found"))
       }
-      current.lastUsed = Date()
-      current.inFlight += 1
+      // GETは通知待ちSSE接続。処理中リクエストとは別に数え、
+      // lastUsed も更新しない（通知接続だけではセッションを延命しない）。
+      let isNotificationStream = request.method == "GET"
+      if isNotificationStream {
+        current.notificationStreams += 1
+      } else {
+        current.lastUsed = Date()
+        current.activeRequests += 1
+      }
       sessions[sessionID] = current
       let response = await current.session.handle(request)
       if request.method == "DELETE", response.statusCode == 200 {
@@ -72,7 +86,8 @@ public actor BridgeRouter {
         await current.session.close(sessionID: sessionID)
         return response
       }
-      return tracked(response, sessionID: sessionID)
+      return tracked(
+        response, sessionID: sessionID, isNotificationStream: isNotificationStream)
     }
 
     guard request.method == "POST", Self.isInitialize(request.body) else {
@@ -100,11 +115,13 @@ public actor BridgeRouter {
       await session.close()
       return response
     }
-    sessions[id] = ActiveSession(id: id, session: session, lastUsed: Date(), inFlight: 1)
+    sessions[id] = ActiveSession(
+      id: id, session: session, lastUsed: Date(), activeRequests: 1,
+      notificationStreams: 0)
     await audit.log(
       event: "session_started",
       fields: ["session": id, "activeSessions": String(sessions.count)])
-    return tracked(response, sessionID: id)
+    return tracked(response, sessionID: id, isNotificationStream: false)
   }
 
   private static func isInitialize(_ body: Data?) -> Bool {
@@ -114,62 +131,111 @@ public actor BridgeRouter {
     return message["method"] as? String == "initialize"
   }
 
-  /// SSEストリーム終了時に inFlight を減らす。
+  /// SSEストリーム終了時に処理中カウントを減らす。
   private nonisolated func tracked(
-    _ response: MCP.HTTPResponse, sessionID: String
+    _ response: MCP.HTTPResponse, sessionID: String, isNotificationStream: Bool
   ) -> MCP.HTTPResponse {
     guard case .stream(let events) = response.body else {
-      Task { await self.finished(sessionID: sessionID) }
+      Task {
+        await self.finished(sessionID: sessionID, isNotificationStream: isNotificationStream)
+      }
       return response
     }
-    let (forwarded, continuation) = AsyncThrowingStream<Data, Swift.Error>.makeStream()
-    let forwarding = Task {
-      do {
-        for try await chunk in events { continuation.yield(chunk) }
-        continuation.finish()
-      } catch {
-        continuation.finish(throwing: error)
-      }
-      await self.finished(sessionID: sessionID)
+    let forwarded = Self.forward(events, limit: Self.streamBufferLimit) {
+      await self.finished(sessionID: sessionID, isNotificationStream: isNotificationStream)
     }
-    continuation.onTermination = { _ in forwarding.cancel() }
     var copy = response
     copy.body = .stream(forwarded)
     return copy
   }
 
-  private func finished(sessionID: String) {
+  /// SSEチャンクを上限付きバッファで転送する。
+  ///
+  /// SDKの `HTTPResponse.Body.stream` は `AsyncThrowingStream` 固定で、
+  /// 下流の読み取りに合わせた真のバックプレッシャーは組めない。
+  /// 代わりにバッファに上限を設け、超過したらメッセージを黙って
+  /// 落とさずエラーで明示的に終了する（クライアントは切断を検知できる）。
+  static func forward(
+    _ events: AsyncThrowingStream<Data, Swift.Error>,
+    limit: Int,
+    onFinish: @escaping @Sendable () async -> Void
+  ) -> AsyncThrowingStream<Data, Swift.Error> {
+    let (forwarded, continuation) = AsyncThrowingStream<Data, Swift.Error>.makeStream(
+      bufferingPolicy: .bufferingOldest(limit))
+    let forwarding = Task {
+      do {
+        for try await chunk in events {
+          if case .dropped = continuation.yield(chunk) {
+            continuation.finish(throwing: BridgeStreamError.bufferOverflow(limit: limit))
+            break
+          }
+        }
+        continuation.finish()
+      } catch {
+        continuation.finish(throwing: error)
+      }
+      await onFinish()
+    }
+    continuation.onTermination = { _ in forwarding.cancel() }
+    return forwarded
+  }
+
+  private func finished(sessionID: String, isNotificationStream: Bool) {
     guard var current = sessions[sessionID] else { return }
-    current.inFlight = max(0, current.inFlight - 1)
-    current.lastUsed = Date()
+    if isNotificationStream {
+      current.notificationStreams = max(0, current.notificationStreams - 1)
+    } else {
+      current.activeRequests = max(0, current.activeRequests - 1)
+      current.lastUsed = Date()
+    }
     sessions[sessionID] = current
   }
 
   /// 上流プロセスが終了していたらそのセッションだけ解放し、
-  /// 次の initialize を受け付ける。実行中のリクエストがある間は、
-  /// その完了（エラー応答）を待つ。
-  private func dropDeadSessionsIfNeeded() async {
-    for (id, current) in sessions where current.inFlight == 0 {
-      guard await !current.session.isUpstreamRunning else { continue }
-      // await の間に状態が変わっている可能性があるので再確認する。
-      guard let latest = sessions[id], latest.inFlight == 0 else { continue }
+  /// 次の initialize を受け付ける。処理中のリクエストがある間は
+  /// その完了を待つが、通知待ちSSE接続は解放を妨げない。
+  func dropDeadSessionsIfNeeded() async {
+    // 削除対象の確定と辞書からの削除は await のない区間で行い、
+    // actor再入で状態が変わる余地をなくす。
+    var closing: [ActiveSession] = []
+    for (id, current) in sessions
+    where current.activeRequests == 0 && !current.session.isUpstreamRunning {
+      closing.append(current)
       sessions.removeValue(forKey: id)
-      await audit.log(event: "session_upstream_dead", fields: ["session": id])
-      await latest.session.close(sessionID: id)
+    }
+    for active in closing {
+      await audit.log(event: "session_upstream_dead", fields: ["session": active.id])
+      await active.session.close(sessionID: active.id)
     }
   }
 
-  private func reapIdle() async {
+  func reapIdle() async {
     await dropDeadSessionsIfNeeded()
     let now = Date()
+    // 通知待ちSSE接続だけでは延命しない。判定と削除は await なしで行う。
+    var closing: [ActiveSession] = []
     for (id, current) in sessions
-    where current.inFlight == 0
+    where current.activeRequests == 0
       && now.timeIntervalSince(current.lastUsed) > TimeInterval(config.idleTimeoutSeconds)
     {
-      guard let latest = sessions[id], latest.inFlight == 0 else { continue }
+      closing.append(current)
       sessions.removeValue(forKey: id)
-      await audit.log(event: "session_idle_timeout", fields: ["session": id])
-      await latest.session.close(sessionID: id)
+    }
+    for active in closing {
+      await audit.log(event: "session_idle_timeout", fields: ["session": active.id])
+      await active.session.close(sessionID: active.id)
+    }
+  }
+}
+
+/// SSE転送バッファが上限を超えた。ストリームはエラーで終了する。
+enum BridgeStreamError: Error, CustomStringConvertible {
+  case bufferOverflow(limit: Int)
+
+  var description: String {
+    switch self {
+    case .bufferOverflow(let limit):
+      return "SSE転送バッファが上限（\(limit)チャンク）を超えたためストリームを終了しました"
     }
   }
 }

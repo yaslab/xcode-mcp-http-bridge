@@ -69,7 +69,7 @@ swift build -c release
 | `upstreamEnvironment` | `{}` | 上流プロセスへ追加で渡す環境変数 |
 | `pathMappings` | `[]` | パスマッピングの対応表。`from`（コンテナ側）→ `to`（Mac側）、どちらも絶対パス、重複不可 |
 | `auditLogPath` | なし | 監査ログの出力先ファイル。省略すると標準エラーへ出る |
-| `idleTimeoutSeconds` | `600` | セッションのアイドルタイムアウト（秒、正の値） |
+| `idleTimeoutSeconds` | `600` | セッションのアイドルタイムアウト（秒、正の値）。GETの通知待ちSSE接続だけでは延命しない |
 | `maxSessions` | `4` | 同時セッション数の上限（正の整数） |
 | `allowedTools` | なし（全許可） | 許可するツールのパターン。空配列は全拒否 |
 | `deniedTools` | `[]` | 拒否するツールのパターン。`allowedTools` より優先 |

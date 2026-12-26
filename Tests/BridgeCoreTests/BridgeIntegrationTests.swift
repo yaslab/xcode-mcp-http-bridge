@@ -25,12 +25,14 @@ final class BridgeIntegrationTests: XCTestCase {
   }
 
   private func makeRouter(
-    allowedTools: [String]? = nil, deniedTools: [String] = [], maxSessions: Int = 4
+    allowedTools: [String]? = nil, deniedTools: [String] = [], maxSessions: Int = 4,
+    idleTimeoutSeconds: Int = 600
   ) throws -> BridgeRouter {
     let config = BridgeConfig(
       port: 18765,
       upstreamCommand: [try mockServerPath()],
       pathMappings: [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")],
+      idleTimeoutSeconds: idleTimeoutSeconds,
       maxSessions: maxSessions,
       allowedTools: allowedTools,
       deniedTools: deniedTools
@@ -105,6 +107,23 @@ final class BridgeIntegrationTests: XCTestCase {
     )
     XCTAssertEqual(response.statusCode, 200)
     return try await Self.collectMessages(response).joined(separator: "\n")
+  }
+
+  /// GETで通知待ちSSE接続を開く。応答を保持している間ストリームは開いたまま。
+  private func openNotificationStream(
+    _ router: BridgeRouter, sessionID: String
+  ) async -> MCP.HTTPResponse {
+    await router.handle(
+      MCP.HTTPRequest(
+        method: "GET",
+        headers: [
+          "Accept": "text/event-stream",
+          "Host": "127.0.0.1:18765",
+          "Mcp-Session-Id": sessionID,
+        ],
+        path: "/mcp"
+      )
+    )
   }
 
   func testInitializeListAndCall() async throws {
@@ -343,5 +362,84 @@ final class BridgeIntegrationTests: XCTestCase {
       origin: "https://evil.example.com"
     )
     XCTAssertNotEqual(response.statusCode, 200)
+  }
+
+  func testNotificationStreamDoesNotExtendIdleTimeout() async throws {
+    let router = try makeRouter(maxSessions: 1, idleTimeoutSeconds: 1)
+    await router.start()
+    defer { Task { await router.shutdown() } }
+
+    let sessionID = try await openSession(router)
+    // 通知待ちSSE接続を維持したままアイドルタイムアウトを過ぎさせる。
+    let stream = await openNotificationStream(router, sessionID: sessionID)
+    XCTAssertEqual(stream.statusCode, 200)
+    try await Task.sleep(for: .milliseconds(1200))
+    await router.reapIdle()
+
+    // 旧セッションは解放され、新規 initialize が上限に当たらない。
+    let stale = await post(
+      router,
+      body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
+      sessionID: sessionID
+    )
+    XCTAssertEqual(stale.statusCode, 404)
+    let reopened = try await openSession(router)
+    XCTAssertNotEqual(reopened, sessionID)
+    _ = stream
+  }
+
+  func testUpstreamDeathWithNotificationStreamFreesSession() async throws {
+    let router = try makeRouter(maxSessions: 1)
+    await router.start()
+    defer { Task { await router.shutdown() } }
+
+    let sessionID = try await openSession(router)
+    let stream = await openNotificationStream(router, sessionID: sessionID)
+    XCTAssertEqual(stream.statusCode, 200)
+
+    let dieResponse = await post(
+      router,
+      body:
+        #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"die","arguments":{}}}"#,
+      sessionID: sessionID
+    )
+    _ = await withTaskGroup(of: [String].self) { group in
+      group.addTask { (try? await Self.collectMessages(dieResponse)) ?? [] }
+      group.addTask {
+        try? await Task.sleep(for: .seconds(3))
+        return []
+      }
+      let first = await group.next() ?? []
+      group.cancelAll()
+      return first
+    }
+    try await Task.sleep(for: .milliseconds(500))
+    await router.dropDeadSessionsIfNeeded()
+
+    // SSE接続が残っていても枠が解放され、新規 initialize できる。
+    let reopened = try await openSession(router)
+    XCTAssertNotEqual(reopened, sessionID)
+    _ = stream
+  }
+
+  func testStreamForwardBufferOverflowTerminatesWithError() async throws {
+    let (source, sourceContinuation) =
+      AsyncThrowingStream<Data, Swift.Error>.makeStream()
+    for _ in 0..<10 {
+      sourceContinuation.yield(Data("chunk".utf8))
+    }
+    sourceContinuation.finish()
+    let forwarded = BridgeRouter.forward(source, limit: 2) {}
+    // 下流が読まない間に転送が進み、上限超過でエラー終了する。
+    try await Task.sleep(for: .milliseconds(500))
+    var received = 0
+    do {
+      for try await _ in forwarded {
+        received += 1
+      }
+      XCTFail("上限超過でエラーになるはず")
+    } catch is BridgeStreamError {
+      XCTAssertLessThanOrEqual(received, 2)
+    }
   }
 }

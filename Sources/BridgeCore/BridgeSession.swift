@@ -15,7 +15,9 @@ public actor BridgeSession {
   private var syncPending = false
   private var closed = false
 
-  public var isUpstreamRunning: Bool { upstream.isRunning }
+  /// 上流の生存状態。`upstream` は不変で内部はロックで守られるため、
+  /// actorを経由せず同期的に読める（ルーターの削除判定をawaitなしで行うため）。
+  public nonisolated var isUpstreamRunning: Bool { upstream.isRunning }
 
   private init(
     server: Server,
