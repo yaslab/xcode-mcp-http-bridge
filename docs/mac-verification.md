@@ -189,6 +189,7 @@ pgrep -fl mcpbridge
 | ワークスペースを開くのが30秒でタイムアウトする | 実行先（run destination）解決待ちのタイムアウト。Actions上の確認では2回失敗し3回目で開けたため、そのままリトライする |
 | 2つ目の initialize が503 | 前のセッションが残っている。DELETEで閉じるか、アイドルタイムアウト（既定600秒）を待つ。上流が落ちていれば自動で解放される |
 | tools/list が空 | Xcode側でMCPが有効か、`allow-folder` の範囲にプロジェクトが入っているか確認 |
+| tools/list の件数が少ない（例：51件のはずが7件） | config.json の `allowedTools` / `deniedTools` で絞っていないか確認する。実機確認では `allowedTools` を指定しない（全許可）か、必要なツールをすべて含めること。2026-12-27の実機確認で、`allowedTools` の絞り込みが原因で7件になっていた事例あり |
 | `--always` が拒否される | 署名を確認: `codesign -dv .build/release/xcode-mcp-http-bridge` の `TeamIdentifier` と `Authority`。未署名・ad-hoc署名では恒常許可は取れない |
 | ポートが開かない | `lsof -nP -iTCP:8765 -sTCP:LISTEN` で占有プロセスを確認。設定の `port` を変えるか占有側を止める |
 
