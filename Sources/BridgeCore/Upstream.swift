@@ -9,6 +9,12 @@ import Synchronization
     import SystemPackage
 #endif
 
+#if canImport(Glibc)
+    import Glibc
+#elseif canImport(Darwin)
+    import Darwin
+#endif
+
 /// 上流の stdio MCPサーバー（`xcrun mcpbridge`）への接続。
 ///
 /// swift-subprocess で子プロセスを起動し、パイプのファイルディスクリプタを
@@ -128,34 +134,53 @@ public final class UpstreamConnection: Sendable {
     }
 
     private func startDrainingStderr(audit: AuditLog) {
-        // FileHandle.bytes はLinuxに無いため readabilityHandler で読む。
-        // 行は AsyncStream に集め、1つのタスクで順序どおり監査ログへ流す
+        // FileHandle.bytes はLinuxに無く、readabilityHandler は大量出力時に
+        // 読み続けられない場合があるため、専用スレッドでブロッキング読み取りする。
+        // 行は上限付きキューに集め、1つのタスクで順序どおり監査ログへ流す
         // （行ごとに Task を作ると順序が保証されない）。
-        let handle = FileHandle(fileDescriptor: stderrRead.rawValue, closeOnDealloc: false)
+        // 読み取り自体は止めない（止めると上流がパイプ書き込みでブロックするため）。
         let buffer = StderrBuffer()
-        let (lines, continuation) = AsyncStream<String>.makeStream()
-        Task {
-            for await line in lines {
-                await audit.log(event: "upstream_stderr", fields: ["line": line])
-            }
-        }
-        handle.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                // stderr の EOF は書き込み側が閉じただけであり、プロセス終了を
-                // 意味しない。生存判定は Subprocess.run の完了で行うため、
-                // ここでは残りのバッファを流して読み取りを終えるだけにする。
-                if let line = buffer.flush() {
-                    continuation.yield(line)
+        let forwarder = StderrLogForwarder(audit: audit)
+        let fd = stderrRead
+        // fd の所有権はこのスレッドに移す。close() 側で閉じると
+        // 読み取り中の read が EBADF になる（FileHandle だと fatal error）。
+        // poll で定期的に起き、接続が閉じられたら自分で fd を閉じて終わる。
+        let thread = Thread { [weak self] in
+            var bytes = [UInt8](repeating: 0, count: 64 << 10)
+            loop: while true {
+                guard let self, !self.state.withLock({ $0.closed }) else { break }
+                var pollFD = pollfd(fd: fd.rawValue, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&pollFD, 1, 500)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
                 }
-                continuation.finish()
-                return
+                if ready == 0 { continue }
+                if pollFD.revents & Int16(POLLIN | POLLHUP) != 0 {
+                    let count = bytes.withUnsafeMutableBytes { read(fd.rawValue, $0.baseAddress, $0.count) }
+                    if count <= 0 { break }
+                    let result = buffer.append(Data(bytes.prefix(count)))
+                    if result.droppedBytes > 0 {
+                        forwarder.addDroppedBytes(result.droppedBytes)
+                    }
+                    for line in result.lines {
+                        forwarder.yield(line)
+                    }
+                } else if pollFD.revents & Int16(POLLERR | POLLNVAL) != 0 {
+                    break loop
+                }
             }
-            for line in buffer.append(data) {
-                continuation.yield(line)
+            // stderr の EOF は書き込み側が閉じただけであり、プロセス終了を
+            // 意味しない。生存判定は Subprocess.run の完了で行うため、
+            // ここでは残りのバッファを流して読み取りを終えるだけにする。
+            if let line = buffer.flush() {
+                forwarder.yield(line)
             }
+            forwarder.finish()
+            try? fd.close()
         }
+        thread.name = "xcode-mcp-http-bridge.stderr"
+        thread.start()
     }
 
     public var isRunning: Bool {
@@ -182,7 +207,7 @@ public final class UpstreamConnection: Sendable {
         runTask.cancel()
         await runTask.value
         try? fromUpstreamRead.close()
-        try? stderrRead.close()
+        // stderrRead は読み取りスレッドが所有し、終了時に閉じる。
     }
 }
 
@@ -304,29 +329,154 @@ func withTimeout<T: Sendable>(_ timeout: Duration, error: any Error, operation: 
 }
 
 /// stderr の行バッファ。readabilityHandler は任意のキューから呼ばれるため Mutex で守る。
-private final class StderrBuffer: Sendable {
-    private let data = Mutex(Data())
+///
+/// 1行の保持量に上限を設ける。改行のない出力が続いてもメモリが
+/// 増え続けず、超過分は破棄してバイト数を数える（読み取りは継続する）。
+final class StderrBuffer: Sendable {
+    /// 1行として保持する最大バイト数。
+    static let maxLineBytes = 64 << 10
 
-    func append(_ chunk: Data) -> [String] {
-        data.withLock { data in
-            data.append(chunk)
-            var lines: [String] = []
-            while let index = data.firstIndex(of: 0x0A) {
-                let line = data[..<index]
-                if !line.isEmpty {
-                    lines.append(String(decoding: line, as: UTF8.self))
+    struct AppendResult {
+        var lines: [String] = []
+        /// 上限超過で破棄したバイト数。
+        var droppedBytes = 0
+    }
+
+    private struct State {
+        /// 現在の行として保持している先頭部分（上限まで）。
+        var data = Data()
+        /// 現在の行で破棄したバイト数（切り詰め印用）。
+        var droppedInLine = 0
+    }
+
+    private let maxLineBytes: Int
+    private let state = Mutex(State())
+
+    init(maxLineBytes: Int = StderrBuffer.maxLineBytes) {
+        self.maxLineBytes = maxLineBytes
+    }
+
+    func append(_ chunk: Data) -> AppendResult {
+        state.withLock { state in
+            var result = AppendResult()
+            var rest = chunk[...]
+            while !rest.isEmpty {
+                let segment: Data.SubSequence
+                let hasNewline: Bool
+                if let index = rest.firstIndex(of: 0x0A) {
+                    segment = rest[..<index]
+                    hasNewline = true
+                    rest = rest[rest.index(after: index)...]
+                } else {
+                    segment = rest
+                    hasNewline = false
+                    rest = rest[rest.endIndex...]
                 }
-                data.removeSubrange(...index)
+                let room = max(0, maxLineBytes - state.data.count)
+                if segment.count <= room {
+                    state.data.append(segment)
+                } else {
+                    state.data.append(segment.prefix(room))
+                    let dropped = segment.count - room
+                    state.droppedInLine += dropped
+                    result.droppedBytes += dropped
+                }
+                if hasNewline {
+                    if let line = Self.takeLine(&state) {
+                        result.lines.append(line)
+                    }
+                }
             }
-            return lines
+            return result
         }
     }
 
     func flush() -> String? {
-        data.withLock { data in
-            guard !data.isEmpty else { return nil }
-            defer { data.removeAll() }
-            return String(decoding: data, as: UTF8.self)
+        state.withLock { state in
+            Self.takeLine(&state)
         }
+    }
+
+    private static func takeLine(_ state: inout State) -> String? {
+        guard !state.data.isEmpty || state.droppedInLine > 0 else { return nil }
+        defer {
+            state.data.removeAll()
+            state.droppedInLine = 0
+        }
+        var line = String(decoding: state.data, as: UTF8.self)
+        if state.droppedInLine > 0 {
+            line += "…(truncated \(state.droppedInLine) bytes)"
+        }
+        return line
+    }
+}
+
+/// stderr の行を上限付きキュー経由で監査ログへ流す。
+///
+/// 1つのタスクで順序どおり書く。キューが溢れたら古い行を破棄し、
+/// 破棄した行数・バイト数を集計して監査ログへ記録する。
+final class StderrLogForwarder: Sendable {
+    /// 転送キューの上限（行数）。
+    static let queueCapacity = 1024
+
+    /// 破棄件数のカウンタ（Mutexはコピーできないためクラスで包む）。
+    private final class DroppedCounter: Sendable {
+        struct Counts {
+            var lines = 0
+            var bytes = 0
+        }
+
+        private let counts = Mutex(Counts())
+
+        var pendingLines: Int { counts.withLock { $0.lines } }
+        func addLine() { counts.withLock { $0.lines += 1 } }
+        func addBytes(_ count: Int) { counts.withLock { $0.bytes += count } }
+        func take() -> Counts {
+            counts.withLock { value in
+                defer { value = Counts() }
+                return value
+            }
+        }
+    }
+
+    private let continuation: AsyncStream<String>.Continuation
+    private let dropped = DroppedCounter()
+
+    /// 破棄された行数（報告済み分を除く。テスト用）。
+    var pendingDroppedLineCount: Int { dropped.pendingLines }
+
+    init(audit: AuditLog, capacity: Int = StderrLogForwarder.queueCapacity) {
+        let (lines, continuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(capacity))
+        self.continuation = continuation
+        Task { [dropped] in
+            func reportDropped() async {
+                let counts = dropped.take()
+                let (lineCount, byteCount) = (counts.lines, counts.bytes)
+                if lineCount > 0 || byteCount > 0 {
+                    await audit.log(
+                        event: "upstream_stderr_dropped",
+                        fields: ["lines": String(lineCount), "bytes": String(byteCount)])
+                }
+            }
+            for await line in lines {
+                await audit.log(event: "upstream_stderr", fields: ["line": line])
+                await reportDropped()
+            }
+            await reportDropped()
+        }
+    }
+
+    func yield(_ line: String) {
+        if case .dropped = continuation.yield(line) {
+            dropped.addLine()
+        }
+    }
+
+    func addDroppedBytes(_ count: Int) {
+        dropped.addBytes(count)
+    }
+
+    func finish() {
+        continuation.finish()
     }
 }

@@ -61,6 +61,27 @@ await server.addTool(
     return .text("slow done")
 }
 
+await server.addTool(
+    Tool(name: "spam_stderr", description: "Writes many lines to stderr", inputSchema: ["type": "object", "properties": ["lines": ["type": "number"]]])
+) { arguments, _ in
+    let lines = arguments["lines"]?.intValue ?? 1000
+    var text = ""
+    for index in 0..<lines {
+        text += "spam line \(index)\n"
+    }
+    FileHandle.standardError.write(Data(text.utf8))
+    return .text("spammed \(lines) lines")
+}
+
+await server.addTool(
+    Tool(name: "spam_stderr_no_newline", description: "Writes bytes without newline to stderr", inputSchema: ["type": "object", "properties": ["bytes": ["type": "number"]]])
+) { arguments, _ in
+    let bytes = arguments["bytes"]?.intValue ?? 100_000
+    FileHandle.standardError.write(Data(repeating: 0x78, count: bytes))
+    FileHandle.standardError.write(Data("\n".utf8))
+    return .text("spammed \(bytes) bytes")
+}
+
 let environment = ProcessInfo.processInfo.environment
 if let pidFile = environment["MOCK_PID_FILE"] {
     try? String(ProcessInfo.processInfo.processIdentifier).write(toFile: pidFile, atomically: true, encoding: .utf8)

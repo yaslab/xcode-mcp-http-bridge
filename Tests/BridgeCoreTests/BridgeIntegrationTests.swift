@@ -34,7 +34,8 @@ struct BridgeIntegrationTests {
     private func makeRouter(
         allowedTools: [String]? = nil, deniedTools: [String] = [], maxSessions: Int = 4,
         idleTimeoutSeconds: Int = 600, upstreamEnvironment: [String: String] = [:],
-        upstreamCommand: [String]? = nil, initializationTimeout: Duration = .seconds(60)
+        upstreamCommand: [String]? = nil, initializationTimeout: Duration = .seconds(60),
+        auditLogPath: String? = nil
     ) throws -> BridgeRouter {
         let config = BridgeConfig(
             port: 18765,
@@ -46,7 +47,7 @@ struct BridgeIntegrationTests {
             allowedTools: allowedTools,
             deniedTools: deniedTools
         )
-        return BridgeRouter(config: config, audit: AuditLog(path: nil), initializationTimeout: initializationTimeout)
+        return BridgeRouter(config: config, audit: AuditLog(path: auditLogPath), initializationTimeout: initializationTimeout)
     }
 
     private func post(_ router: BridgeRouter, body: String, sessionID: String? = nil, origin: String? = nil) async -> MCP.HTTPResponse {
@@ -401,6 +402,33 @@ struct BridgeIntegrationTests {
         // プロセスは生きているので、同じセッションで通常どおり呼べる。
         let body = try await callEcho(router, sessionID: sessionID)
         #expect(body.contains("/workspaces/foo/App.xcodeproj"), "\(body)")
+    }
+
+    @Test func massiveStderrDoesNotBlockToolCalls() async throws {
+        let auditPath = NSTemporaryDirectory() + "bridge-stderr-\(UUID().uuidString).log"
+        defer { try? FileManager.default.removeItem(atPath: auditPath) }
+        let router = try makeRouter(auditLogPath: auditPath)
+        await router.start()
+        defer { Task { await router.shutdown() } }
+        let sessionID = try await openSession(router)
+
+        // 改行なし1MBと短い行5000行をstderrへ流す。
+        let noNewline = await post(router, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"spam_stderr_no_newline","arguments":{"bytes":1000000}}}"#, sessionID: sessionID)
+        #expect(noNewline.statusCode == 200)
+        _ = try await Self.collectMessages(noNewline)
+        let spam = await post(router, body: #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"spam_stderr","arguments":{"lines":5000}}}"#, sessionID: sessionID)
+        #expect(spam.statusCode == 200)
+        _ = try await Self.collectMessages(spam)
+
+        // 大量出力の後も通常どおり呼べる。
+        let body = try await callEcho(router, sessionID: sessionID)
+        #expect(body.contains("/workspaces/foo/App.xcodeproj"), "\(body)")
+
+        // 破棄・切り詰めが監査ログに残る。
+        try await waitUntil(timeoutSeconds: 10) {
+            let contents = (try? String(contentsOfFile: auditPath, encoding: .utf8)) ?? ""
+            return contents.contains("upstream_stderr_dropped") || contents.contains("truncated")
+        }
     }
 
     @Test func dynamicToolAppearsAfterListChanged() async throws {
