@@ -17,6 +17,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Cache Swift build
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: ${{ runner.os }}-${{ runner.arch }}-swift-${{ hashFiles('Package.resolved', 'Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-swift-
+
       - name: Swift version
         run: swift --version
 
