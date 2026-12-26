@@ -17,6 +17,8 @@ public struct BridgeConfig: Codable, Sendable {
   public var auditLogPath: String?
   /// セッションのアイドルタイムアウト（秒）。
   public var idleTimeoutSeconds: Int
+  /// 同時セッション数の上限。セッションごとに上流を1つ起動する。
+  public var maxSessions: Int
   /// 許可するツールのパターン（完全一致または末尾 `*` の前方一致）。
   /// nil なら全許可。空配列は全拒否。
   public var allowedTools: [String]?
@@ -31,6 +33,7 @@ public struct BridgeConfig: Codable, Sendable {
     pathMappings: [PathMapping] = [],
     auditLogPath: String? = nil,
     idleTimeoutSeconds: Int = 600,
+    maxSessions: Int = 4,
     allowedTools: [String]? = nil,
     deniedTools: [String] = []
   ) {
@@ -41,6 +44,7 @@ public struct BridgeConfig: Codable, Sendable {
     self.pathMappings = pathMappings
     self.auditLogPath = auditLogPath
     self.idleTimeoutSeconds = idleTimeoutSeconds
+    self.maxSessions = maxSessions
     self.allowedTools = allowedTools
     self.deniedTools = deniedTools
   }
@@ -52,7 +56,7 @@ public struct BridgeConfig: Codable, Sendable {
 
   private enum CodingKeys: String, CodingKey {
     case listenHost, port, upstreamCommand, upstreamEnvironment, pathMappings, auditLogPath,
-      idleTimeoutSeconds, allowedTools, deniedTools
+      idleTimeoutSeconds, maxSessions, allowedTools, deniedTools
   }
 
   /// 旧設定キー。`listenHost` が無い場合のみ読む。
@@ -82,6 +86,8 @@ public struct BridgeConfig: Codable, Sendable {
     idleTimeoutSeconds =
       try container.decodeIfPresent(Int.self, forKey: .idleTimeoutSeconds)
       ?? defaults.idleTimeoutSeconds
+    maxSessions =
+      try container.decodeIfPresent(Int.self, forKey: .maxSessions) ?? defaults.maxSessions
     allowedTools = try container.decodeIfPresent([String].self, forKey: .allowedTools)
     deniedTools =
       try container.decodeIfPresent([String].self, forKey: .deniedTools)
@@ -116,6 +122,9 @@ public struct BridgeConfig: Codable, Sendable {
     guard idleTimeoutSeconds > 0 else {
       throw ConfigError.invalidIdleTimeout(idleTimeoutSeconds)
     }
+    guard maxSessions > 0 else {
+      throw ConfigError.invalidMaxSessions(maxSessions)
+    }
     for pattern in (allowedTools ?? []) + deniedTools {
       guard !pattern.trimmingCharacters(in: .whitespaces).isEmpty else {
         throw ConfigError.emptyToolPattern
@@ -143,6 +152,7 @@ public enum ConfigError: Error, CustomStringConvertible {
   case emptyUpstreamCommand
   case upstreamCommandNotAbsolute(String)
   case invalidIdleTimeout(Int)
+  case invalidMaxSessions(Int)
   case pathMappingNotAbsolute(String, String)
   case duplicatePathMapping(String)
   case emptyToolPattern
@@ -159,6 +169,8 @@ public enum ConfigError: Error, CustomStringConvertible {
       return "upstreamCommand の先頭は絶対パスで指定してください: \(command)"
     case .invalidIdleTimeout(let seconds):
       return "idleTimeoutSeconds は正の値で指定してください: \(seconds)"
+    case .invalidMaxSessions(let count):
+      return "maxSessions は正の値で指定してください: \(count)"
     case .pathMappingNotAbsolute(let from, let to):
       return "pathMappings は絶対パスで指定してください: \(from) -> \(to)"
     case .duplicatePathMapping(let path):

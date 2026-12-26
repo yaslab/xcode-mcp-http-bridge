@@ -18,7 +18,7 @@ Xcode（ヘッドレスモード）
 
 - 公式Swift SDK for MCP 1.0 を使用。HTTP側は `StatefulHTTPServerTransport` ＋セッション振り分けルーター、Xcode側はSDKの `Client` ＋ stdio。
 - 上流の `tools/list` をHTTP側へ動的登録し、`tools/call` を中継する。`list_changed` 通知で再同期する。
-- 同時セッションは1つまで。2つ目の `initialize` は 503 で拒否する。
+- 同時セッションは設定 `maxSessions`（既定4）まで。セッションごとに上流を1つ起動し、`Mcp-Session-Id` で振り分ける。上限到達時の新規 `initialize` は 503 で拒否する。
 - パスマッピング: 設定ファイルの対応表で、ツール引数中のコンテナ側パスをMac側パスへ書き換え、結果中のパスは逆変換する。
 - ツール呼び出しは監査ログ（1行1JSON）に記録する。
 
@@ -51,6 +51,7 @@ swift build -c release
   ],
   "auditLogPath": "/Users/me/Library/Logs/xcode-mcp-http-bridge.log",
   "idleTimeoutSeconds": 600,
+  "maxSessions": 4,
   "allowedTools": ["XcodeList*", "XcodeGet*", "BuildProject"],
   "deniedTools": []
 }
@@ -59,6 +60,10 @@ swift build -c release
 - `listenHost` は待ち受けホスト。既定は `127.0.0.1`（このMacからのみ到達可能）。
   `--listen-host` でも上書きできる。旧キー `host` も読める。
 - 認証はない。`listenHost` を広げる場合は、下記「dev containerからの到達」の注意を読むこと。
+- `maxSessions` は同時セッション数の上限（既定4、正の整数のみ）。
+  セッションごとに `mcpbridge` を1つ起動する。同じワークスペースを
+  複数セッションで同時に操作すると、ビルドや編集が競合しうる。
+  ブリッジでは防げないので、利用側で避けること。別ワークスペース同士なら問題ない。
 - `auditLogPath` を省略すると監査ログは標準エラーへ出る。
 - `allowedTools` / `deniedTools` はツール許可リスト。パターンは完全一致と
   末尾 `*` の前方一致（例 `Xcode*`）。`allowedTools` を省略すると全許可、
@@ -133,7 +138,7 @@ swift test
 ```
 
 統合テストはモックstdio MCPサーバーを上流にして、HTTP側の initialize → tools/list → tools/call、
-パスマッピングの往復、2セッション目の拒否、Origin検証を確認する。
+パスマッピングの往復、複数セッションの同時接続と上限超過時の拒否、上流死亡時の解放、Origin検証を確認する。
 Xcode実機（mcpbridge）との接続はmacOS上で別途確認が要る。
 
 ## Mac実機確認・常駐・署名

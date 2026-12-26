@@ -59,7 +59,6 @@ public actor BridgeSession {
       await upstream.close()
       throw error
     }
-    await audit.log(event: "session_started")
     return session
   }
 
@@ -211,12 +210,14 @@ public actor BridgeSession {
     return (name, id)
   }
 
-  public func close() async {
+  public func close(sessionID: String? = nil) async {
     guard !closed else { return }
     closed = true
     await server.stop()
     await upstream.close()
-    await audit.log(event: "session_closed")
+    await audit.log(
+      event: "session_closed",
+      fields: sessionID.map { ["session": $0] } ?? [:])
   }
 
   private static func jsonString(_ arguments: [String: Value]) -> String {

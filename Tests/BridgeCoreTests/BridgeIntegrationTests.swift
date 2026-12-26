@@ -25,12 +25,13 @@ final class BridgeIntegrationTests: XCTestCase {
   }
 
   private func makeRouter(
-    allowedTools: [String]? = nil, deniedTools: [String] = []
+    allowedTools: [String]? = nil, deniedTools: [String] = [], maxSessions: Int = 4
   ) throws -> BridgeRouter {
     let config = BridgeConfig(
       port: 18765,
       upstreamCommand: [try mockServerPath()],
       pathMappings: [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")],
+      maxSessions: maxSessions,
       allowedTools: allowedTools,
       deniedTools: deniedTools
     )
@@ -78,6 +79,34 @@ final class BridgeIntegrationTests: XCTestCase {
     }
   }
 
+  private static let initializeBody =
+    #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
+
+  /// initialize してセッションIDを返す。initialized 通知まで送る。
+  private func openSession(_ router: BridgeRouter) async throws -> String {
+    let response = await post(router, body: Self.initializeBody)
+    XCTAssertEqual(response.statusCode, 200)
+    let sessionID = try XCTUnwrap(response.headers[HTTPHeaderName.sessionID])
+    _ = try await Self.collectMessages(response)
+    _ = await post(
+      router,
+      body: #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+      sessionID: sessionID
+    )
+    return sessionID
+  }
+
+  private func callEcho(_ router: BridgeRouter, sessionID: String) async throws -> String {
+    let response = await post(
+      router,
+      body:
+        #"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"echo_path","arguments":{"path":"/workspaces/foo/App.xcodeproj"}}}"#,
+      sessionID: sessionID
+    )
+    XCTAssertEqual(response.statusCode, 200)
+    return try await Self.collectMessages(response).joined(separator: "\n")
+  }
+
   func testInitializeListAndCall() async throws {
     let router = try makeRouter()
     await router.start()
@@ -93,14 +122,6 @@ final class BridgeIntegrationTests: XCTestCase {
     let sessionID = try XCTUnwrap(initResponse.headers[HTTPHeaderName.sessionID])
     let initMessages = try await Self.collectMessages(initResponse)
     XCTAssertTrue(initMessages.contains { $0.contains("xcode-mcp-http-bridge") }, "\(initMessages)")
-
-    // 2つ目の initialize は拒否される
-    let secondInit = await post(
-      router,
-      body:
-        #"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test2","version":"1"}}}"#
-    )
-    XCTAssertEqual(secondInit.statusCode, 503)
 
     // notifications/initialized
     let initialized = await post(
@@ -238,6 +259,76 @@ final class BridgeIntegrationTests: XCTestCase {
     )
     let callBody = try await Self.collectMessages(callResponse).joined(separator: "\n")
     XCTAssertTrue(callBody.contains("/workspaces/foo/App.xcodeproj"), callBody)
+  }
+
+  func testTwoSessionsConcurrentAndLimit() async throws {
+    let router = try makeRouter(maxSessions: 2)
+    await router.start()
+    defer { Task { await router.shutdown() } }
+
+    let first = try await openSession(router)
+    let second = try await openSession(router)
+    XCTAssertNotEqual(first, second)
+
+    // 両セッションで tools/call できる
+    let firstBody = try await callEcho(router, sessionID: first)
+    XCTAssertTrue(firstBody.contains("/workspaces/foo/App.xcodeproj"), firstBody)
+    let secondBody = try await callEcho(router, sessionID: second)
+    XCTAssertTrue(secondBody.contains("/workspaces/foo/App.xcodeproj"), secondBody)
+
+    // 上限到達時の新規 initialize は 503
+    let third = await post(router, body: Self.initializeBody)
+    XCTAssertEqual(third.statusCode, 503)
+
+    // 片方を DELETE すれば枠が空き、新規 initialize できる
+    let deleteResponse = await router.handle(
+      MCP.HTTPRequest(
+        method: "DELETE",
+        headers: ["Host": "127.0.0.1:18765", "Mcp-Session-Id": first],
+        path: "/mcp"
+      )
+    )
+    XCTAssertEqual(deleteResponse.statusCode, 200)
+    let reopened = try await openSession(router)
+    XCTAssertNotEqual(reopened, first)
+    XCTAssertNotEqual(reopened, second)
+  }
+
+  func testUpstreamDeathDoesNotAffectOtherSession() async throws {
+    let router = try makeRouter(maxSessions: 2)
+    await router.start()
+    defer { Task { await router.shutdown() } }
+
+    let dying = try await openSession(router)
+    let survivor = try await openSession(router)
+
+    // 片方の上流を落とす
+    let dieResponse = await post(
+      router,
+      body:
+        #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"die","arguments":{}}}"#,
+      sessionID: dying
+    )
+    _ = await withTaskGroup(of: [String].self) { group in
+      group.addTask { (try? await Self.collectMessages(dieResponse)) ?? [] }
+      group.addTask {
+        try? await Task.sleep(for: .seconds(3))
+        return []
+      }
+      let first = await group.next() ?? []
+      group.cancelAll()
+      return first
+    }
+    try await Task.sleep(for: .milliseconds(500))
+
+    // もう片方は通常どおり呼べる
+    let body = try await callEcho(router, sessionID: survivor)
+    XCTAssertTrue(body.contains("/workspaces/foo/App.xcodeproj"), body)
+
+    // 死んだセッションの枠は解放され、新規 initialize できる
+    let reopened = try await openSession(router)
+    XCTAssertNotEqual(reopened, dying)
+    XCTAssertNotEqual(reopened, survivor)
   }
 
   func testOriginRejected() async throws {

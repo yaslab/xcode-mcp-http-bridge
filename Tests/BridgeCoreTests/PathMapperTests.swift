@@ -171,6 +171,22 @@ final class ConfigValidationTests: XCTestCase {
     XCTAssertThrowsError(try config.validate())
   }
 
+  func testMaxSessionsDefaultAndValidation() throws {
+    XCTAssertEqual(BridgeConfig().maxSessions, 4)
+    var config = BridgeConfig()
+    config.maxSessions = 0
+    XCTAssertThrowsError(try config.validate())
+    config.maxSessions = -1
+    XCTAssertThrowsError(try config.validate())
+    config.maxSessions = 2
+    XCTAssertNoThrow(try config.validate())
+    let decoded = try JSONDecoder().decode(
+      BridgeConfig.self, from: Data(#"{"maxSessions": 7}"#.utf8))
+    XCTAssertEqual(decoded.maxSessions, 7)
+    let defaulted = try JSONDecoder().decode(BridgeConfig.self, from: Data("{}".utf8))
+    XCTAssertEqual(defaulted.maxSessions, 4)
+  }
+
   func testInvalidPortRejected() {
     var config = BridgeConfig()
     config.port = 0
