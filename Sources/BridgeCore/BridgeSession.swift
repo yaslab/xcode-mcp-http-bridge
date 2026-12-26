@@ -37,7 +37,7 @@ public actor BridgeSession {
     let server = Server(name: "xcode-mcp-http-bridge", version: "0.1.0")
     let transport = StatefulHTTPServerTransport(
       validators: [
-        OriginValidator.localhost(port: config.port),
+        BridgeOriginValidator(port: config.port, extraAllowedHosts: [config.listenHost]),
         AcceptHeaderValidator(mode: .requiresEventStream),
         ContentTypeValidator(),
         ProtocolVersionValidator(),

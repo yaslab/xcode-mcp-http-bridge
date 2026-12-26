@@ -58,7 +58,7 @@ scripts/sign.sh "<IDENTITY>"
 mkdir -p ~/.config/xcode-mcp-http-bridge ~/Library/Logs
 cat > ~/.config/xcode-mcp-http-bridge/config.json <<'JSON'
 {
-  "host": "127.0.0.1",
+  "listenHost": "127.0.0.1",
   "port": 8765,
   "upstreamCommand": ["/usr/bin/xcrun", "mcpbridge"],
   "pathMappings": [],

@@ -63,16 +63,43 @@ final class ConfigTests: XCTestCase {
     let json = Data(#"{"port": 9000, "pathMappings": [{"from": "/w", "to": "/Users/me/w"}]}"#.utf8)
     let config = try JSONDecoder().decode(BridgeConfig.self, from: json)
     XCTAssertEqual(config.port, 9000)
-    XCTAssertEqual(config.host, "127.0.0.1")
+    XCTAssertEqual(config.listenHost, "127.0.0.1")
     XCTAssertEqual(config.upstreamCommand, ["/usr/bin/xcrun", "mcpbridge"])
     XCTAssertEqual(config.pathMappings.count, 1)
     try config.validate()
   }
 
-  func testNonLoopbackRejected() {
+  func testNonLoopbackAllowed() throws {
     var config = BridgeConfig()
-    config.host = "0.0.0.0"
+    config.listenHost = "0.0.0.0"
+    try config.validate()
+    XCTAssertFalse(config.isLoopbackListenHost)
+  }
+
+  func testListenHostFromJSON() throws {
+    let json = Data(#"{"listenHost": "0.0.0.0"}"#.utf8)
+    let config = try JSONDecoder().decode(BridgeConfig.self, from: json)
+    XCTAssertEqual(config.listenHost, "0.0.0.0")
+  }
+
+  func testLegacyHostKeyStillDecodes() throws {
+    let json = Data(#"{"host": "0.0.0.0"}"#.utf8)
+    let config = try JSONDecoder().decode(BridgeConfig.self, from: json)
+    XCTAssertEqual(config.listenHost, "0.0.0.0")
+  }
+
+  func testEmptyListenHostRejected() {
+    var config = BridgeConfig()
+    config.listenHost = ""
     XCTAssertThrowsError(try config.validate())
+  }
+
+  func testLoopbackListenHosts() {
+    for host in ["127.0.0.1", "localhost", "::1"] {
+      var config = BridgeConfig()
+      config.listenHost = host
+      XCTAssertTrue(config.isLoopbackListenHost, host)
+    }
   }
 }
 

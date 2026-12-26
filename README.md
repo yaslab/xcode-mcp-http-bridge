@@ -2,13 +2,13 @@
 
 XcodeのMCP（`xcrun mcpbridge`、stdio方式）を、Streamable HTTPで呼べるようにするブリッジ。
 Xcode MCPはヘッドレスモード（Xcode 27系 `xcrun mcp-server`）を前提とし、Xcodeのウィンドウは開かない。
-将来、dev container内のエージェントから呼び出すことを想定している。設計の詳細は [docs/design.md](docs/design.md) を参照。
+dev container（Podman Desktop想定）内のエージェントからも呼び出せる（後述）。設計の詳細は [docs/design.md](docs/design.md) を参照。
 
 ## 構成
 
 ```
-クライアント（将来: dev container内のエージェント）
-  │ Streamable HTTP（127.0.0.1、認証なし、Origin/Host・Content-Type検証あり）
+クライアント（dev container内のエージェント等）
+  │ Streamable HTTP（既定は127.0.0.1、認証なし、Origin/Host・Content-Type検証あり）
   ▼
 xcode-mcp-http-bridge（Mac上）
   │ stdio（セッションごとに xcrun mcpbridge を1つ起動）
@@ -42,7 +42,7 @@ swift build -c release
 
 ```json
 {
-  "host": "127.0.0.1",
+  "listenHost": "127.0.0.1",
   "port": 8765,
   "upstreamCommand": ["/usr/bin/xcrun", "mcpbridge"],
   "upstreamEnvironment": {},
@@ -54,9 +54,39 @@ swift build -c release
 }
 ```
 
-- `host` は `127.0.0.1` か `localhost` のみ（認証なしのため外部公開しない）。
+- `listenHost` は待ち受けホスト。既定は `127.0.0.1`（このMacからのみ到達可能）。
+  `--listen-host` でも上書きできる。旧キー `host` も読める。
+- 認証はない。`listenHost` を広げる場合は、下記「dev containerからの到達」の注意を読むこと。
 - `auditLogPath` を省略すると監査ログは標準エラーへ出る。
 - `MCP_XCODE_PID`（対象Xcodeの指定）と `MCP_XCODE_SESSION_ID`（再接続時の安定セッションID）は、ブリッジの環境変数から上流へそのまま引き継がれる。
+
+## dev containerからの到達（Podman Desktop）
+
+Podman Desktop（macOS）のコンテナからは、`host.containers.internal` でMacに届く。
+ただし既定の `127.0.0.1` 待ち受けでは届かないため、設定で待ち受けを広げる。
+
+```json
+{
+  "listenHost": "0.0.0.0",
+  "port": 8765,
+  "pathMappings": [
+    { "from": "/workspaces/my-app", "to": "/Users/me/Developer/my-app" }
+  ]
+}
+```
+
+コンテナ側のMCPクライアントには `http://host.containers.internal:8765/mcp` を登録する。
+
+注意:
+
+- **認証はない。** `0.0.0.0` で待ち受けると、LAN内の他端末からも到達でき、
+  Xcodeツールを実行できてしまう。信頼できるネットワークでのみ使うこと。
+  非ループバックで起動すると、起動ログと監査ログに警告が出る。
+- 初回起動時にmacOSのファイアウォールが受信接続の許可を確認する場合がある。
+  許可しないとコンテナから届かない。
+- ブラウザ経由の攻撃対策としてOrigin検証は維持している。`Origin` ヘッダーのある
+  リクエストはループバックのOriginのみ許可し、Originのない非ブラウザクライアントは
+  Hostが `host.containers.internal` / `host.docker.internal` / IPアドレス等の場合に通す。
 
 ## Xcode側の前提（ヘッドレスモード）
 

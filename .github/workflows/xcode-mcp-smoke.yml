@@ -42,7 +42,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/smoke"
           cat > "$RUNNER_TEMP/smoke/config.json" <<JSON
           {
-            "host": "127.0.0.1",
+            "listenHost": "127.0.0.1",
             "port": 8765,
             "upstreamCommand": ["/usr/bin/xcrun", "mcpbridge"],
             "pathMappings": [{ "from": "/workspaces/xcode-mcp-http-bridge", "to": "$GITHUB_WORKSPACE" }],

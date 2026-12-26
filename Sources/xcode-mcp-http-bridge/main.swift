@@ -23,6 +23,12 @@ struct XcodeMCPHTTPBridge: AsyncParsableCommand {
   @Option(name: .long, help: "待ち受けポート。設定ファイルの値を上書きする。")
   var port: Int?
 
+  @Option(
+    name: .long,
+    help: "待ち受けホスト。設定ファイルの値を上書きする。既定は 127.0.0.1。0.0.0.0 にすると認証なしで LAN に開く。"
+  )
+  var listenHost: String?
+
   func run() async throws {
     var bridgeConfig = BridgeConfig()
     if let config {
@@ -35,6 +41,9 @@ struct XcodeMCPHTTPBridge: AsyncParsableCommand {
     }
     if let port {
       bridgeConfig.port = port
+    }
+    if let listenHost {
+      bridgeConfig.listenHost = listenHost
     }
     do {
       try bridgeConfig.validate()
@@ -60,7 +69,7 @@ func runBridge(config: BridgeConfig) async throws {
       (name: $0.name.canonicalName, value: $0.value)
     }
     // HTTPTypes は Host を authority へ移すため、Host ヘッダーとして戻す
-    // （戻さないと OriginValidator の Host 検証が素通りする）。
+    // （戻さないと Host 検証が素通りする）。
     if let authority = request.head.authority,
       !headerFields.contains(where: { $0.name.lowercased() == "host" })
     {
@@ -100,11 +109,21 @@ func runBridge(config: BridgeConfig) async throws {
 
   let app = Application(
     router: router,
-    configuration: .init(address: .hostname(config.host, port: config.port))
+    configuration: .init(address: .hostname(config.listenHost, port: config.port))
   )
+  if !config.isLoopbackListenHost {
+    let warning =
+      "警告: listenHost \(config.listenHost) はループバック以外です。"
+      + "認証はないため、LAN 内の他端末からも Xcode ツールを実行できます。"
+    FileHandle.standardError.write(Data((warning + "\n").utf8))
+    await audit.log(
+      event: "non_loopback_listen_warning",
+      fields: ["listenHost": config.listenHost, "port": String(config.port), "message": warning]
+    )
+  }
   await audit.log(
     event: "bridge_started",
-    fields: ["host": config.host, "port": String(config.port)]
+    fields: ["listenHost": config.listenHost, "port": String(config.port)]
   )
   do {
     try await app.runService()

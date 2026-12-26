@@ -2,8 +2,10 @@ import Foundation
 
 /// ブリッジ設定。JSONファイルから読み込む。
 public struct BridgeConfig: Codable, Sendable {
-  /// バインドするホスト。ローカル利用のみのため 127.0.0.1 / localhost のみ許可する。
-  public var host: String
+  /// 待ち受けホスト。既定はループバックのみ。
+  /// dev container から到達させる場合は "0.0.0.0" 等を指定するが、
+  /// 認証はないため LAN 内の他端末からも到達できるようになる。
+  public var listenHost: String
   public var port: Int
   /// 上流（stdio MCPサーバー）の起動コマンド。既定は `xcrun mcpbridge`。
   public var upstreamCommand: [String]
@@ -17,7 +19,7 @@ public struct BridgeConfig: Codable, Sendable {
   public var idleTimeoutSeconds: Int
 
   public init(
-    host: String = "127.0.0.1",
+    listenHost: String = "127.0.0.1",
     port: Int = 8765,
     upstreamCommand: [String] = ["/usr/bin/xcrun", "mcpbridge"],
     upstreamEnvironment: [String: String] = [:],
@@ -25,7 +27,7 @@ public struct BridgeConfig: Codable, Sendable {
     auditLogPath: String? = nil,
     idleTimeoutSeconds: Int = 600
   ) {
-    self.host = host
+    self.listenHost = listenHost
     self.port = port
     self.upstreamCommand = upstreamCommand
     self.upstreamEnvironment = upstreamEnvironment
@@ -35,14 +37,23 @@ public struct BridgeConfig: Codable, Sendable {
   }
 
   private enum CodingKeys: String, CodingKey {
-    case host, port, upstreamCommand, upstreamEnvironment, pathMappings, auditLogPath,
+    case listenHost, port, upstreamCommand, upstreamEnvironment, pathMappings, auditLogPath,
       idleTimeoutSeconds
+  }
+
+  /// 旧設定キー。`listenHost` が無い場合のみ読む。
+  private enum LegacyCodingKeys: String, CodingKey {
+    case host
   }
 
   public init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     let defaults = BridgeConfig()
-    host = try container.decodeIfPresent(String.self, forKey: .host) ?? defaults.host
+    let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+    listenHost =
+      try container.decodeIfPresent(String.self, forKey: .listenHost)
+      ?? legacy.decodeIfPresent(String.self, forKey: .host)
+      ?? defaults.listenHost
     port = try container.decodeIfPresent(Int.self, forKey: .port) ?? defaults.port
     upstreamCommand =
       try container.decodeIfPresent([String].self, forKey: .upstreamCommand)
@@ -64,9 +75,16 @@ public struct BridgeConfig: Codable, Sendable {
     return try JSONDecoder().decode(BridgeConfig.self, from: data)
   }
 
+  /// 待ち受けがループバックのみかどうか。非ループバックでは起動時に警告を出す。
+  public var isLoopbackListenHost: Bool {
+    let host = listenHost.lowercased()
+    return host == "localhost" || host == "::1" || host == "[::1]"
+      || host.hasPrefix("127.")
+  }
+
   public func validate() throws {
-    guard host == "127.0.0.1" || host == "localhost" else {
-      throw ConfigError.nonLoopbackHost(host)
+    guard !listenHost.trimmingCharacters(in: .whitespaces).isEmpty else {
+      throw ConfigError.emptyListenHost
     }
     guard (1...65535).contains(port) else {
       throw ConfigError.invalidPort(port)
@@ -97,7 +115,7 @@ public struct BridgeConfig: Codable, Sendable {
 }
 
 public enum ConfigError: Error, CustomStringConvertible {
-  case nonLoopbackHost(String)
+  case emptyListenHost
   case invalidPort(Int)
   case emptyUpstreamCommand
   case upstreamCommandNotAbsolute(String)
@@ -107,8 +125,8 @@ public enum ConfigError: Error, CustomStringConvertible {
 
   public var description: String {
     switch self {
-    case .nonLoopbackHost(let host):
-      return "host は 127.0.0.1 か localhost のみ指定できます: \(host)"
+    case .emptyListenHost:
+      return "listenHost が空です"
     case .invalidPort(let port):
       return "port が範囲外です: \(port)"
     case .emptyUpstreamCommand:

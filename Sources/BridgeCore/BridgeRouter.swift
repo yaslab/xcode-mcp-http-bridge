@@ -16,6 +16,7 @@ public actor BridgeRouter {
 
   private let config: BridgeConfig
   private let audit: AuditLog
+  private let originValidator: BridgeOriginValidator
   private var active: ActiveSession?
   private var starting = false
   private var reaperTask: Task<Void, Never>?
@@ -23,6 +24,8 @@ public actor BridgeRouter {
   public init(config: BridgeConfig, audit: AuditLog) {
     self.config = config
     self.audit = audit
+    self.originValidator = BridgeOriginValidator(
+      port: config.port, extraAllowedHosts: [config.listenHost])
   }
 
   public func start() {
@@ -43,6 +46,12 @@ public actor BridgeRouter {
   }
 
   public func handle(_ request: MCP.HTTPRequest) async -> MCP.HTTPResponse {
+    // セッション生成（上流起動）より前に Origin / Host を検証する。
+    if let rejection = originValidator.validate(
+      request, context: HTTPValidationContext(method: request.method))
+    {
+      return rejection
+    }
     await dropDeadSessionIfNeeded()
     if let sessionID = request.headers.first(where: { $0.key.lowercased() == "mcp-session-id" })?
       .value
