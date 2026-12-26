@@ -1,0 +1,135 @@
+import Foundation
+import Synchronization
+
+#if canImport(System)
+    import System
+#else
+    import SystemPackage
+#endif
+
+#if canImport(Glibc)
+    import Glibc
+#elseif canImport(Darwin)
+    import Darwin
+#endif
+
+/// 上流 stderr を専用スレッドで読み捨て、行ごとに監査ログへ流す。
+///
+/// FileHandle.bytes はLinuxに無く、readabilityHandler は大量出力時に
+/// 読み続けられない場合があるため、ブロッキング読み取りする。
+/// 読み取り自体は止めない（止めると上流がパイプ書き込みでブロックするため）。
+/// fd の所有権はこのスレッドに移る。close() 側で閉じると読み取り中の
+/// read が EBADF になるため、poll で定期的に起き、接続が閉じられたら
+/// 自分で fd を閉じて終わる。
+enum StderrDrainer {
+    static func start(fd: FileDescriptor, audit: AuditLog, isClosed: @escaping @Sendable () -> Bool) {
+        let buffer = StderrBuffer()
+        let forwarder = StderrLogForwarder(audit: audit)
+        let thread = Thread {
+            var bytes = [UInt8](repeating: 0, count: 64 << 10)
+            loop: while true {
+                guard !isClosed() else { break }
+                var pollFD = pollfd(fd: fd.rawValue, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&pollFD, 1, 500)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if ready == 0 { continue }
+                if pollFD.revents & Int16(POLLIN | POLLHUP) != 0 {
+                    let count = bytes.withUnsafeMutableBytes { read(fd.rawValue, $0.baseAddress, $0.count) }
+                    if count <= 0 { break }
+                    let result = buffer.append(Data(bytes.prefix(count)))
+                    if result.droppedBytes > 0 {
+                        forwarder.addDroppedBytes(result.droppedBytes)
+                    }
+                    for line in result.lines {
+                        forwarder.yield(line)
+                    }
+                } else if pollFD.revents & Int16(POLLERR | POLLNVAL) != 0 {
+                    break loop
+                }
+            }
+            // stderr の EOF は書き込み側が閉じただけであり、プロセス終了を
+            // 意味しない。生存判定は Subprocess.run の完了で行うため、
+            // ここでは残りのバッファを流して読み取りを終えるだけにする。
+            if let line = buffer.flush() {
+                forwarder.yield(line)
+            }
+            forwarder.finish()
+            try? fd.close()
+        }
+        thread.name = "\(BridgeInfo.name).stderr"
+        thread.start()
+    }
+}
+
+/// stderr の行を上限付きキュー経由で監査ログへ流す。
+///
+/// 1つのタスクで順序どおり書く。キューが溢れたら古い行を破棄し、
+/// 破棄した行数・バイト数を集計して監査ログへ記録する。
+final class StderrLogForwarder: Sendable {
+    /// 転送キューの上限（行数）。
+    static let queueCapacity = 1024
+
+    /// 破棄件数のカウンタ（Mutexはコピーできないためクラスで包む）。
+    private final class DroppedCounter: Sendable {
+        struct Counts {
+            var lines = 0
+            var bytes = 0
+        }
+
+        private let counts = Mutex(Counts())
+
+        var pendingLines: Int { counts.withLock { $0.lines } }
+        func addLine() { counts.withLock { $0.lines += 1 } }
+        func addBytes(_ count: Int) { counts.withLock { $0.bytes += count } }
+        func take() -> Counts {
+            counts.withLock { value in
+                defer { value = Counts() }
+                return value
+            }
+        }
+    }
+
+    private let continuation: AsyncStream<String>.Continuation
+    private let dropped = DroppedCounter()
+
+    /// 破棄された行数（報告済み分を除く。テスト用）。
+    var pendingDroppedLineCount: Int { dropped.pendingLines }
+
+    init(audit: AuditLog, capacity: Int = StderrLogForwarder.queueCapacity) {
+        let (lines, continuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(capacity))
+        self.continuation = continuation
+        Task { [dropped] in
+            func reportDropped() async {
+                let counts = dropped.take()
+                let (lineCount, byteCount) = (counts.lines, counts.bytes)
+                if lineCount > 0 || byteCount > 0 {
+                    await audit.log(
+                        event: "upstream_stderr_dropped",
+                        fields: ["lines": String(lineCount), "bytes": String(byteCount)])
+                }
+            }
+            for await line in lines {
+                await audit.log(event: "upstream_stderr", fields: ["line": line])
+                await reportDropped()
+            }
+            await reportDropped()
+        }
+    }
+
+    func yield(_ line: String) {
+        if case .dropped = continuation.yield(line) {
+            dropped.addLine()
+        }
+    }
+
+    func addDroppedBytes(_ count: Int) {
+        dropped.addBytes(count)
+    }
+
+    func finish() {
+        continuation.finish()
+    }
+}
