@@ -1,0 +1,86 @@
+# Xcode MCP HTTPブリッジ設計メモ
+
+作成日: 2026-12-26
+状態: 方針決定済み、実装未着手
+
+## 目的
+
+XcodeのMCP（`xcrun mcpbridge`、stdio方式）をHTTP（Streamable HTTP）で呼べるようにする。
+Xcode MCPはヘッドレスモード（Xcode 27系 `xcrun mcp-server`）を前提とする。Xcodeのウィンドウは開かない。
+当面はローカル利用のみ。将来、dev container内のエージェントから呼び出すことを想定する。
+
+## 方針
+
+- Swiftで自作する
+- 公式Swift SDK for MCP 1.0を使う
+  - Xcode側: SDKの `Client` ＋ stdioトランスポートで `xcrun mcpbridge` に接続
+    - `StdioTransport()` 引数なしは自プロセスのstdin/stdout用。子プロセス相手では `Process` で `xcrun mcpbridge` を起動し、そのパイプを `StdioTransport(input:output:)` に `FileDescriptor` で渡す（SDK READMEのクライアント例どおり）
+    - mcpbridgeのstderrはstdoutパイプに混ぜず、別に読み捨て／ログへ流す（詰まると子プロセスが止まる）
+    - `MCP_XCODE_PID`（対象Xcodeの指定）と `MCP_XCODE_SESSION_ID`（再接続時の安定したセッションID）は環境変数で素通しできるようにする
+    - SDK 1.0の `Client` は既定で新仕様（2026-07-28）の `server/discover` を先に試し、旧仕様サーバーには `initialize` へフォールバックする。mcpbridge相手にこのプローブが無害かは未確認のため、実装時にhandshake固定の可否を確認する
+  - HTTP側: SDKのHTTPサーバートランスポートでStreamable HTTPを受ける
+    - トランスポートは2種ある。`StatelessHTTPServerTransport` は新仕様（2026-07-28）クライアント専用でセッションもSSEもない。既存エージェント（handshake世代）を受けるには `StatefulHTTPServerTransport` が要る
+    - セッション管理はSDK任せにできない。`initialize` で `Server` ＋ `StatefulHTTPServerTransport` を作り、以降は `Mcp-Session-Id` で振り分け、`DELETE` とアイドルタイムアウトで閉じるルーターを自前で書く（公式のSwiftNIO製HTTPサンプルがこの形で、両世代を1エンドポイントで受ける）
+  - SDKはソケットを開かないため、HTTPサーバー（Hummingbird想定）で受けたリクエストをSDKへ渡す配線を自前で書く。SSEストリーム応答（`HTTPResponse.body` の `.stream`）をそのまま流せることが配線側の要件になる
+- JSON-RPC素通しではなく、プロトコルを解釈して再公開する
+  - `tools/list` で取得したツール一覧をHTTP側サーバーへ動的に登録し、呼び出しを中継する
+  - ツール一覧の変更通知（list_changed）も中継する
+
+## 構成
+
+```
+クライアント（将来: dev container内のエージェント）
+  │ Streamable HTTP
+  ▼
+ブリッジ常駐プロセス（Mac上、127.0.0.1バインド）
+  │ stdio（セッションごとに xcrun mcpbridge を1つ起動）
+  ▼
+Xcode
+```
+
+## 決定事項
+
+- 認証なし（ローカル利用のみのため）
+- バインドは `127.0.0.1` のみ。外部から到達できないようにする
+- 認証なしでも `OriginValidator.localhost` などのHost／Origin検証とContent-Type検証は入れる。`127.0.0.1` バインドだけでは、ブラウザで開いたWebページからlocalhostへPOSTされてXcodeツールを実行される経路（DNSリバインディング等）が残る。公式HTTPサンプルも「認証なし・127.0.0.1のみ」でありながらこの検証を入れている
+- 同時セッションは当面1つまで。2つ目は拒否する
+- 要件: Swift 6.2.3以降、macOS 15以降（SDK要件）
+
+## 未決定・将来検討
+
+- dev containerからの到達方法
+  - コンテナはMacのループバック外のため、`127.0.0.1` バインドでは届かない可能性がある
+  - その段階でバインド範囲（Dockerブリッジ側インターフェース等）と認証の要否を改めて決める
+- ツールの絞り込み（許可リスト）。最初は全許可＋監査ログで開始し、必要になったら絞る
+- 監査ログの形式と保存先
+- サーバーからクライアントへの逆方向リクエスト（elicitation等）の扱い
+- ツール定義と結果の素通し精度。mcpbridgeは `outputSchema` を宣言しながら `structuredContent` を省略するなど仕様から外れる応答を返すことが報告されている。`tools/list` で得た定義をSDKの `Tool` 型へ詰め替えて再登録すると、未知フィールドの欠落やスキーマと結果の不整合で厳格なクライアントが弾く可能性がある。`addTool` の再登録方式と、`setHandler` で `tools/list`／`tools/call` をそのまま中継する方式のどちらが素通しに近いか、実装時に比べる
+- 長時間ツール（ビルド・テスト）の進捗通知とキャンセルの中継。HTTP側クライアントのキャンセルがmcpbridge側の実行停止まで届くかは未確認
+- Xcode 27系のヘッドレスモード（`xcrun mcp-server enable`）の利用可否は未確認
+
+## 障害時の振る舞い
+
+- Xcodeが閉じている／プロジェクト未オープン: mcpbridgeの応答をそのまま返し、ブリッジは落とさない
+- mcpbridgeが終了したら: セッションを切断し、次回接続で再起動する
+- 長時間ツール（ビルド・テスト）: HTTP側タイムアウトを長めに取り、SSEで進捗通知を流す
+
+## 進め方
+
+1. 最小構成（単一セッション、認証なし、ツール中継、監査ログ）を実装
+2. MacローカルからHTTPクライアントで `XcodeListWindows` とビルドが通ることを確認
+3. dev containerからの到達方法と同時セッションの扱いを詰める
+
+## 裏取り（2026-12-26）
+
+- [Swift.org: The Official Swift SDK for MCP Reaches 1.0](https://www.swift.org/blog/swift-sdk-for-mcp-reaches-1.0/) — Swift 6.2.3以降・macOS 15以降、HTTPトランスポートはソケットを開かず自前HTTPサーバーと配線すること、`StatelessHTTPServerTransport` は2026-07-28クライアント用であること、`addTool` の動的登録で `list_changed` が送られること
+- [公式HTTPサンプル（Examples/http-server）](https://github.com/modelcontextprotocol/swift-sdk/blob/main/Examples/http-server/main.swift) — handshake世代はセッションごとに `Server` ＋ `StatefulHTTPServerTransport` を作るルーターが要ること、認証なし・127.0.0.1のみでも `OriginValidator.localhost` 等の検証を入れること、アイドルセッションの回収が自前であること
+
+## 追記（2026-12-26）
+
+- ブリッジはコード署名する（yaslab決定）。コマンドラインツールはDeveloper ID Application証明書で `codesign --force --options runtime --timestamp --sign "Developer ID Application: ..."` と署名する。ヘッドレスモードの恒常許可（--always）は署名済みエージェントが条件のため。公証（notarytool）は配布時のみ必要で、ローカル利用では不要な見込み（未確認）。
+- ワークスペースのパス問題: dev container側はMac側の絶対パスを知らない。解決法の候補:
+  1. コンテナにホストと同じ絶対パスでマウントする（パスが一致し、変換不要）
+  2. ブリッジ設定にパスマッピング（コンテナ側プレフィックス→Mac側プレフィックス）を持ち、ツール引数のパスを書き換える
+  3. ブリッジ設定にワークスペースを名前→Mac側パスで登録し、クライアントは名前で開く（開ける範囲も限定できる）
+  4. ブリッジ設定で対象ワークスペースを固定し、起動時に開いておく
+- ワークスペースのパス解決は方式2（ブリッジ側パスマッピング）で始める（2026-12-26 yaslab決定）。
