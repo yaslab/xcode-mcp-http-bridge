@@ -65,30 +65,89 @@ struct FileAuditSinkTests {
         #expect(sink.rotationFailureCount == 1)
     }
 
-    @Test func rotationRemoveFailureKeepsExistingLog() throws {
+    @Test func rotationMoveFailureKeepsPreviousGeneration() throws {
         let path = temporaryPath()
         defer {
             try? FileManager.default.removeItem(atPath: path)
             try? FileManager.default.removeItem(atPath: path + ".1")
         }
-        // 前世代が既にある状態で、その削除に失敗させる。
+        // 前世代が既にある状態で、退避（アトミック置換）に失敗させる。
         try Data("previous\n".utf8).write(to: URL(fileURLWithPath: path + ".1"))
-        struct RemoveError: Error {}
-        let moveCounter = Counter()
+        struct MoveError: Error {}
         var operations = FileAuditSink.FileOperations()
-        operations.removeItem = { _ in throw RemoveError() }
-        operations.moveItem = { _, _ in _ = moveCounter.increment() }
+        operations.moveItem = { _, _ in throw MoveError() }
         var sink = try #require(FileAuditSink(path: path, maxFileSize: 100, operations: operations))
         for index in 0..<10 {
             sink.write(line(index))
         }
-        // 削除に失敗したら退避へ進まず、現行も前世代もそのまま残る。
-        #expect(moveCounter.count == 0)
+        // 退避に失敗しても前世代は消えず、現行へ全件追記が継続する。
         let all = try contents(path)
         for index in 0..<10 {
             #expect(all.contains("\"index\":\"\(index)\""), "index \(index) が失われている")
         }
         #expect(try contents(path + ".1") == "previous\n")
+        #expect(sink.rotationFailureCount == 1)
+    }
+
+    @Test func rotationReplacesExistingPreviousGeneration() throws {
+        let path = temporaryPath()
+        defer {
+            try? FileManager.default.removeItem(atPath: path)
+            try? FileManager.default.removeItem(atPath: path + ".1")
+        }
+        // 前世代が既にある状態で正常にローテーションさせる。
+        try Data("stale\n".utf8).write(to: URL(fileURLWithPath: path + ".1"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path + ".1")
+        var sink = try #require(FileAuditSink(path: path, maxFileSize: 100, operations: .init()))
+        for index in 0..<10 {
+            sink.write(line(index))
+        }
+        // 前世代は今回の現行分で置き換わり、古い前世代は残らない。
+        let rotated = try contents(path + ".1")
+        #expect(rotated.contains("\"index\":\"0\""))
+        #expect(!rotated.contains("stale"))
+        #expect(try contents(path).contains("\"index\":\"9\""))
+        let rotatedAttributes = try FileManager.default.attributesOfItem(atPath: path + ".1")
+        #expect(rotatedAttributes[.posixPermissions] as? Int == 0o600)
+        #expect(sink.rotationFailureCount == 0)
+    }
+
+    @Test func rotationRetryAfterFailureSucceeds() throws {
+        let path = temporaryPath()
+        defer {
+            try? FileManager.default.removeItem(atPath: path)
+            try? FileManager.default.removeItem(atPath: path + ".1")
+        }
+        try Data("previous\n".utf8).write(to: URL(fileURLWithPath: path + ".1"))
+        struct MoveError: Error {}
+        let moveCounter = Counter()
+        let realMoveItem = FileAuditSink.FileOperations().moveItem
+        var operations = FileAuditSink.FileOperations()
+        operations.moveItem = { source, destination in
+            // 最初のローテーションだけ失敗させ、再試行では実物の置換を使う。
+            if moveCounter.increment() == 1 {
+                throw MoveError()
+            }
+            try realMoveItem(source, destination)
+        }
+        var sink = try #require(FileAuditSink(path: path, maxFileSize: 100, operations: operations))
+        for index in 0..<10 {
+            sink.write(line(index))
+        }
+        // 失敗時点では前世代が保持され、現行へ追記が継続している。
+        #expect(try contents(path + ".1") == "previous\n")
+        #expect(sink.rotationFailureCount == 1)
+        // 再試行間隔（1MB）を超える追記でローテーションを再試行させる。
+        let filler = Data(repeating: UInt8(ascii: "x"), count: (1 << 20) + 1)
+        sink.write(filler)
+        // 再試行が成功し、前世代は失敗前までの現行分で置き換わる。
+        #expect(moveCounter.count == 2)
+        let rotated = try contents(path + ".1")
+        #expect(rotated.contains("\"index\":\"0\""))
+        #expect(rotated.contains("\"index\":\"9\""))
+        #expect(!rotated.contains("previous"))
+        let attributes = try FileManager.default.attributesOfItem(atPath: path)
+        #expect(attributes[.size] as? Int == filler.count)
         #expect(sink.rotationFailureCount == 1)
     }
 

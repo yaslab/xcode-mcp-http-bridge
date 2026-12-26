@@ -1,5 +1,11 @@
 import Foundation
 
+#if canImport(Glibc)
+    import Glibc
+#elseif canImport(Darwin)
+    import Darwin
+#endif
+
 /// 監査ログのファイル出力。権限0600で追記し、サイズが上限を
 /// 超えたら `<path>.1` へ1世代だけローテーションする。
 ///
@@ -16,8 +22,16 @@ struct FileAuditSink: AuditSink {
 
     /// ローテーションで使うファイル操作。テストで失敗を注入できるよう分離する。
     struct FileOperations: Sendable {
-        var removeItem: @Sendable (String) throws -> Void = { try FileManager.default.removeItem(atPath: $0) }
-        var moveItem: @Sendable (String, String) throws -> Void = { try FileManager.default.moveItem(atPath: $0, toPath: $1) }
+        /// 現行ファイルを前世代へ移す。`FileManager.moveItem` は退避先が
+        /// 存在すると失敗するため、先に退避先を削除すると移動失敗で
+        /// 前世代が失われる。`rename(2)` は既存の退避先をアトミックに
+        /// 置き換え、失敗時は現行・前世代ともそのまま残る。
+        /// 両パスは同一ディレクトリ内なので rename で足りる。
+        var moveItem: @Sendable (String, String) throws -> Void = { source, destination in
+            if rename(source, destination) != 0 {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
         var createFile: @Sendable (String) -> Bool = {
             FileManager.default.createFile(atPath: $0, contents: nil, attributes: [.posixPermissions: 0o600])
         }
@@ -87,7 +101,8 @@ struct FileAuditSink: AuditSink {
 
     /// 現在のファイルを `<path>.1` へ移し、新しいファイルを作る（1世代のみ）。
     ///
-    /// 退避に失敗した場合は元のファイルを上書きせず、追記を継続する。
+    /// 退避はアトミック置換なので、前世代があっても置き換わり、
+    /// 失敗した場合は現行・前世代とも失われず、追記を継続する。
     /// 新規ファイルの作成・オープンに失敗した場合は標準エラーへ切り替える
     /// （退避済みの前世代はそのまま残る）。
     private mutating func rotate() {
@@ -95,9 +110,6 @@ struct FileAuditSink: AuditSink {
         fileHandle = nil
         let rotated = path + ".1"
         do {
-            if FileManager.default.fileExists(atPath: rotated) {
-                try operations.removeItem(rotated)
-            }
             try operations.moveItem(path, rotated)
         } catch {
             rotationFailureCount += 1
