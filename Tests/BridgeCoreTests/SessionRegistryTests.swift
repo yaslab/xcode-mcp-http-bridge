@@ -12,7 +12,7 @@ struct SessionRegistryTests {
 
     private typealias Registry = SessionRegistry<FakeSession>
 
-    private let t0 = Date(timeIntervalSince1970: 1_000_000)
+    private let t0 = ContinuousClock.now
 
     private func makeRegistryWithSession(id: String = "s1", session: FakeSession = FakeSession()) -> Registry {
         var registry = Registry()
@@ -135,12 +135,12 @@ struct SessionRegistryTests {
 
     @Test func activeRequestUpdatesLastUsedAndCounts() {
         var registry = makeRegistryWithSession()
-        let later = t0.addingTimeInterval(60)
+        let later = t0.advanced(by: .seconds(60))
         #expect(registry.beginRequest(id: "s1", kind: .active, now: later) != nil)
         #expect(registry.entry(id: "s1")?.activeRequests == 1)
         #expect(registry.entry(id: "s1")?.lastUsed == later)
 
-        let finishedAt = later.addingTimeInterval(30)
+        let finishedAt = later.advanced(by: .seconds(30))
         registry.finishRequest(id: "s1", isNotificationStream: false, now: finishedAt)
         #expect(registry.entry(id: "s1")?.activeRequests == 0)
         #expect(registry.entry(id: "s1")?.lastUsed == finishedAt)
@@ -152,7 +152,7 @@ struct SessionRegistryTests {
 
     @Test func notificationStreamDoesNotExtendIdleUnlessRequested() {
         var registry = makeRegistryWithSession()
-        let later = t0.addingTimeInterval(60)
+        let later = t0.advanced(by: .seconds(60))
         #expect(registry.beginRequest(id: "s1", kind: .notificationStream(extendIdle: false), now: later) != nil)
         #expect(registry.entry(id: "s1")?.notificationStreams == 1)
         #expect(registry.entry(id: "s1")?.activeRequests == 0)
@@ -164,7 +164,7 @@ struct SessionRegistryTests {
         #expect(registry.entry(id: "s1")?.lastUsed == later)
 
         // 通知接続の終了は lastUsed を更新しない。
-        registry.finishRequest(id: "s1", isNotificationStream: true, now: later.addingTimeInterval(600))
+        registry.finishRequest(id: "s1", isNotificationStream: true, now: later.advanced(by: .seconds(600)))
         #expect(registry.entry(id: "s1")?.notificationStreams == 1)
         #expect(registry.entry(id: "s1")?.lastUsed == later)
     }
@@ -180,7 +180,7 @@ struct SessionRegistryTests {
 
     @Test func touchUpdatesLastUsed() {
         var registry = makeRegistryWithSession()
-        let later = t0.addingTimeInterval(120)
+        let later = t0.advanced(by: .seconds(120))
         registry.touch(id: "s1", now: later)
         #expect(registry.entry(id: "s1")?.lastUsed == later)
     }
@@ -188,30 +188,30 @@ struct SessionRegistryTests {
     @Test func idleExtractionRespectsTimeoutBoundary() {
         var registry = makeRegistryWithSession()
         // ちょうどタイムアウトでは回収しない（超過で回収）。
-        var extracted = registry.extractIdleSessions(now: t0.addingTimeInterval(600), idleTimeout: 600) { _ in false }
+        var extracted = registry.extractIdleSessions(now: t0.advanced(by: .seconds(600)), idleTimeout: .seconds(600)) { _ in false }
         #expect(extracted.isEmpty)
         #expect(registry.count == 1)
 
-        extracted = registry.extractIdleSessions(now: t0.addingTimeInterval(601), idleTimeout: 600) { _ in false }
+        extracted = registry.extractIdleSessions(now: t0.advanced(by: .seconds(601)), idleTimeout: .seconds(600)) { _ in false }
         #expect(extracted.map(\.id) == ["s1"])
         #expect(registry.count == 0)
     }
 
     @Test func idleExtractionSkipsActiveRequestsAndRunningTools() {
         var registry = makeRegistryWithSession()
-        let later = t0.addingTimeInterval(3600)
+        let later = t0.advanced(by: .seconds(3600))
 
         // 処理中リクエストがある間は回収しない。
         _ = registry.beginRequest(id: "s1", kind: .active, now: t0)
-        #expect(registry.extractIdleSessions(now: later, idleTimeout: 600) { _ in false }.isEmpty)
+        #expect(registry.extractIdleSessions(now: later, idleTimeout: .seconds(600)) { _ in false }.isEmpty)
         registry.finishRequest(id: "s1", isNotificationStream: false, now: t0)
 
         // 実行中ツールがある間は回収しない。
-        #expect(registry.extractIdleSessions(now: later, idleTimeout: 600) { _ in true }.isEmpty)
+        #expect(registry.extractIdleSessions(now: later, idleTimeout: .seconds(600)) { _ in true }.isEmpty)
 
         // 通知待ちSSE接続だけでは回収を妨げない。
         _ = registry.beginRequest(id: "s1", kind: .notificationStream(extendIdle: false), now: t0)
-        #expect(registry.extractIdleSessions(now: later, idleTimeout: 600) { _ in false }.map(\.id) == ["s1"])
+        #expect(registry.extractIdleSessions(now: later, idleTimeout: .seconds(600)) { _ in false }.map(\.id) == ["s1"])
     }
 
     @Test func deadExtractionRequiresStoppedUpstreamAndNoActivity() {

@@ -16,8 +16,11 @@ public actor BridgeRouter {
     private let audit: AuditLog
     /// セッション初期化（上流接続＋初回ツール同期）全体の上限時間。
     private let initializationTimeout: Duration
+    /// アイドル判定用の単調時計。壁時計の変更でセッションが
+    /// 早期回収されたり延命されたりしないよう ContinuousClock を使う。
+    private let clock = ContinuousClock()
     /// 現在時刻の取得。アイドル判定のテストで時間を進められるよう注入可能にする。
-    private let now: @Sendable () -> Date
+    private let now: @Sendable () -> ContinuousClock.Instant
     private let originValidator: BridgeOriginValidator
     private var registry = SessionRegistry<BridgeSession>()
     private var reaperTask: Task<Void, Never>?
@@ -26,11 +29,12 @@ public actor BridgeRouter {
     private var startingTasks: [UUID: Task<MCP.HTTPResponse, Never>] = [:]
     private var shutdownTask: Task<Void, Never>?
 
-    public init(config: BridgeConfig, audit: AuditLog, initializationTimeout: Duration = .seconds(60), now: @escaping @Sendable () -> Date = { Date() }) {
+    public init(config: BridgeConfig, audit: AuditLog, initializationTimeout: Duration = .seconds(60), now: (@Sendable () -> ContinuousClock.Instant)? = nil) {
         self.config = config
         self.audit = audit
         self.initializationTimeout = initializationTimeout
-        self.now = now
+        let clock = self.clock
+        self.now = now ?? { clock.now }
         self.originValidator = BridgeOriginValidator(
             port: config.port, extraAllowedHosts: [config.listenHost])
     }
@@ -245,7 +249,7 @@ public actor BridgeRouter {
         await dropDeadSessionsIfNeeded()
         // 通知待ちSSE接続だけでは延命しない。判定と削除は await なしで行う。
         let closing = registry.extractIdleSessions(
-            now: now(), idleTimeout: TimeInterval(config.idleTimeoutSeconds),
+            now: now(), idleTimeout: .seconds(config.idleTimeoutSeconds),
             hasRunningToolCalls: { $0.hasRunningToolCalls })
         for entry in closing {
             await audit.log(event: "session_idle_timeout", fields: ["session": entry.id])

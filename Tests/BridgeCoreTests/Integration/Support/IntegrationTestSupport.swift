@@ -33,7 +33,7 @@ extension IntegrationTestSupport {
         allowedTools: [String]? = nil, deniedTools: [String] = [], maxSessions: Int = 4,
         idleTimeoutSeconds: Int = 600, upstreamEnvironment: [String: String] = [:],
         upstreamCommand: [String]? = nil, initializationTimeout: Duration = .seconds(60),
-        auditLogPath: String? = nil, now: @escaping @Sendable () -> Date = { Date() }
+        auditLogPath: String? = nil, now: (@Sendable () -> ContinuousClock.Instant)? = nil
     ) throws -> BridgeRouter {
         let config = BridgeConfig(
             port: 18765,
@@ -136,10 +136,10 @@ extension IntegrationTestSupport {
     }
 }
 
-/// テスト用の手動時計。
+/// テスト用の手動時計（単調時計の Instant を手で進める）。
 final class ManualClock: Sendable {
-    private let current = Mutex(Date())
+    private let current = Mutex(ContinuousClock.now)
 
-    func now() -> Date { current.withLock { $0 } }
-    func advance(seconds: TimeInterval) { current.withLock { $0 = $0.addingTimeInterval(seconds) } }
+    func now() -> ContinuousClock.Instant { current.withLock { $0 } }
+    func advance(seconds: Int) { current.withLock { $0 = $0.advanced(by: .seconds(seconds)) } }
 }

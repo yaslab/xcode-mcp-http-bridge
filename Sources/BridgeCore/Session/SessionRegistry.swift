@@ -11,7 +11,8 @@ struct SessionRegistry<Session: Sendable> {
     struct Entry {
         let id: String
         let session: Session
-        var lastUsed: Date
+        /// 最終利用時刻（単調時計。壁時計の変更に影響されない）。
+        var lastUsed: ContinuousClock.Instant
         /// 処理中のリクエスト数（GETの通知待ちSSE接続は含めない）。
         var activeRequests: Int
         /// GETによる通知待ちSSE接続数。セッションの延命には使わない。
@@ -74,7 +75,7 @@ struct SessionRegistry<Session: Sendable> {
     /// initialize リクエスト自体が処理中のため activeRequests は1から始まる。
     /// shutdown 開始後やID重複では登録せず false を返す
     /// （呼び出し側がセッションを閉じる）。その場合も予約枠は解放される。
-    mutating func register(id: String, session: Session, now: Date, startingID: UUID) -> Bool {
+    mutating func register(id: String, session: Session, now: ContinuousClock.Instant, startingID: UUID) -> Bool {
         startingSlotIDs.remove(startingID)
         guard !isShuttingDown, sessions[id] == nil else { return false }
         sessions[id] = Entry(id: id, session: session, lastUsed: now, activeRequests: 1, notificationStreams: 0)
@@ -90,7 +91,7 @@ struct SessionRegistry<Session: Sendable> {
     // MARK: - リクエストの開始と終了
 
     /// リクエスト開始を記録し、対象セッションを返す。未登録なら nil。
-    mutating func beginRequest(id: String, kind: RequestKind, now: Date) -> Session? {
+    mutating func beginRequest(id: String, kind: RequestKind, now: ContinuousClock.Instant) -> Session? {
         guard var entry = sessions[id] else { return nil }
         switch kind {
         case .active:
@@ -107,7 +108,7 @@ struct SessionRegistry<Session: Sendable> {
 
     /// リクエスト（SSEストリーム含む）の終了を記録する。
     /// 通常リクエストの終了は lastUsed も更新するが、通知接続の終了はしない。
-    mutating func finishRequest(id: String, isNotificationStream: Bool, now: Date) {
+    mutating func finishRequest(id: String, isNotificationStream: Bool, now: ContinuousClock.Instant) {
         guard var entry = sessions[id] else { return }
         if isNotificationStream {
             entry.notificationStreams = max(0, entry.notificationStreams - 1)
@@ -119,7 +120,7 @@ struct SessionRegistry<Session: Sendable> {
     }
 
     /// ツール完了時に lastUsed を更新する。
-    mutating func touch(id: String, now: Date) {
+    mutating func touch(id: String, now: ContinuousClock.Instant) {
         guard var entry = sessions[id] else { return }
         entry.lastUsed = now
         sessions[id] = entry
@@ -139,10 +140,10 @@ struct SessionRegistry<Session: Sendable> {
     /// アイドルタイムアウトを超えたセッションを取り除いて返す。
     /// 処理中のリクエストや実行中ツールがあるセッションは回収しない。
     /// 通知待ちSSE接続だけでは延命しない。
-    mutating func extractIdleSessions(now: Date, idleTimeout: TimeInterval, hasRunningToolCalls: (Session) -> Bool) -> [Entry] {
+    mutating func extractIdleSessions(now: ContinuousClock.Instant, idleTimeout: Duration, hasRunningToolCalls: (Session) -> Bool) -> [Entry] {
         extract { entry in
             entry.activeRequests == 0 && !hasRunningToolCalls(entry.session)
-                && now.timeIntervalSince(entry.lastUsed) > idleTimeout
+                && entry.lastUsed.duration(to: now) > idleTimeout
         }
     }
 
