@@ -37,13 +37,7 @@ public final class UpstreamConnection: Sendable {
         state.withLock { $0.instructions = instructions }
     }
 
-    private init(
-        client: Client,
-        runTask: Task<Void, Never>,
-        toUpstreamWrite: FileDescriptor,
-        fromUpstreamRead: FileDescriptor,
-        stderrRead: FileDescriptor
-    ) {
+    private init(client: Client, runTask: Task<Void, Never>, toUpstreamWrite: FileDescriptor, fromUpstreamRead: FileDescriptor, stderrRead: FileDescriptor) {
         self.client = client
         self.runTask = runTask
         self.toUpstreamWrite = toUpstreamWrite
@@ -68,16 +62,10 @@ public final class UpstreamConnection: Sendable {
 
         var platformOptions = PlatformOptions()
         // キャンセル時に SIGTERM → 5秒猶予 → SIGKILL の順で終わらせる。
-        platformOptions.teardownSequence = [
-            .gracefulShutDown(allowedDurationToNextStep: .seconds(5))
-        ]
+        platformOptions.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(5))]
         // 親プロセスの環境変数を引き継ぐため、passthroughEnvironmentKeys は
         // そのまま上流へ渡る。設定側の upstreamEnvironment が優先される。
-        let overrides = Dictionary(
-            uniqueKeysWithValues: config.upstreamEnvironment.map {
-                (Environment.Key(stringLiteral: $0.key), Optional($0.value))
-            }
-        )
+        let overrides = Dictionary(uniqueKeysWithValues: config.upstreamEnvironment.map { (Environment.Key(stringLiteral: $0.key), Optional($0.value)) })
         let configuration = Configuration(
             executable: .path(FilePath(command[0])),
             arguments: Arguments(Array(command.dropFirst())),
@@ -86,15 +74,8 @@ public final class UpstreamConnection: Sendable {
         )
 
         // mcpbridge相手に server/discover プローブを送らないよう handshake 固定にする。
-        let client = Client(
-            name: "xcode-mcp-http-bridge",
-            version: "0.1.0",
-            configuration: Client.Configuration(protocolMode: .handshake)
-        )
-        let transport = StdioTransport(
-            input: fromUpstream.readEnd,
-            output: toUpstream.writeEnd
-        )
+        let client = Client(name: "xcode-mcp-http-bridge", version: "0.1.0", configuration: Client.Configuration(protocolMode: .handshake))
+        let transport = StdioTransport(input: fromUpstream.readEnd, output: toUpstream.writeEnd)
 
         // run は子プロセスが終わるまで戻らない。body はキャンセルされるまで待ち、
         // キャンセルが teardownSequence（SIGTERM→猶予→SIGKILL）を起動する。
@@ -112,10 +93,7 @@ public final class UpstreamConnection: Sendable {
                 }
             } catch {
                 if !Task.isCancelled {
-                    await audit.log(
-                        event: "upstream_spawn_failed",
-                        fields: ["error": String(describing: error)]
-                    )
+                    await audit.log(event: "upstream_spawn_failed", fields: ["error": String(describing: error)])
                 }
             }
             state.markFinished()

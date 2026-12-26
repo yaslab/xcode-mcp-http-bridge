@@ -120,9 +120,7 @@ public struct PathMapper: Sendable {
     }
 
     /// ツール結果中のテキストと structuredContent のパスを逆変換する。
-    public func mapResultToContainer(
-        _ result: CallTool.Result, toolName: String? = nil
-    ) -> CallTool.Result {
+    public func mapResultToContainer(_ result: CallTool.Result, toolName: String? = nil) -> CallTool.Result {
         guard !isEmpty else { return result }
         let textEnabled = !isTextMappingDisabled(toolName: toolName)
         var result = result

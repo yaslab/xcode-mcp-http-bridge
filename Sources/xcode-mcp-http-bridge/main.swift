@@ -14,10 +14,7 @@ import Synchronization
 
 @main
 struct XcodeMCPHTTPBridge: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(
-        commandName: "xcode-mcp-http-bridge",
-        abstract: "Xcode MCP（xcrun mcpbridge）をStreamable HTTPで公開するブリッジ。"
-    )
+    static let configuration = CommandConfiguration(commandName: "xcode-mcp-http-bridge", abstract: "Xcode MCP（xcrun mcpbridge）をStreamable HTTPで公開するブリッジ。")
 
     @Option(name: .long, help: "設定ファイル（JSON）のパス。省略時は既定値で起動する。")
     var config: String?
@@ -25,10 +22,7 @@ struct XcodeMCPHTTPBridge: AsyncParsableCommand {
     @Option(name: .long, help: "待ち受けポート。設定ファイルの値を上書きする。")
     var port: Int?
 
-    @Option(
-        name: .long,
-        help: "待ち受けホスト。設定ファイルの値を上書きする。既定は 127.0.0.1。0.0.0.0 にすると認証なしで LAN に開く。"
-    )
+    @Option(name: .long, help: "待ち受けホスト。設定ファイルの値を上書きする。既定は 127.0.0.1。0.0.0.0 にすると認証なしで LAN に開く。")
     var listenHost: String?
 
     func run() async throws {
@@ -77,12 +71,7 @@ func runBridge(config: BridgeConfig) async throws {
         {
             headerFields.append((name: "Host", value: authority))
         }
-        let mcpRequest = MCP.HTTPRequest(
-            method: request.method.rawValue,
-            headerFields: headerFields,
-            body: Data(body.readableBytesView),
-            path: request.uri.path
-        )
+        let mcpRequest = MCP.HTTPRequest(method: request.method.rawValue, headerFields: headerFields, body: Data(body.readableBytesView), path: request.uri.path)
         let mcpResponse = await bridgeRouter.handle(mcpRequest)
 
         var headers = HTTPFields()
@@ -109,10 +98,7 @@ func runBridge(config: BridgeConfig) async throws {
     router.delete("/mcp") { request, _ in try await handleMCP(request: request) }
     router.get("/health") { _, _ in "ok" }
 
-    let app = Application(
-        router: router,
-        configuration: .init(address: .hostname(config.listenHost, port: config.port))
-    )
+    let app = Application(router: router, configuration: .init(address: .hostname(config.listenHost, port: config.port)))
     if !config.isLoopbackListenHost {
         var warning =
             "警告: listenHost \(config.listenHost) はループバック以外です。"
@@ -121,24 +107,14 @@ func runBridge(config: BridgeConfig) async throws {
             warning += " allowedTools が未指定のため全ツールが許可されています。"
         }
         FileHandle.standardError.write(Data((warning + "\n").utf8))
-        await audit.log(
-            event: "non_loopback_listen_warning",
-            fields: ["listenHost": config.listenHost, "port": String(config.port), "message": warning]
-        )
+        await audit.log(event: "non_loopback_listen_warning", fields: ["listenHost": config.listenHost, "port": String(config.port), "message": warning])
     }
-    await audit.log(
-        event: "bridge_started",
-        fields: ["listenHost": config.listenHost, "port": String(config.port)]
-    )
+    await audit.log(event: "bridge_started", fields: ["listenHost": config.listenHost, "port": String(config.port)])
     // GETの通知用SSEはセッションを閉じるまで終わらないため、runService の
     // graceful shutdown だけでは互いに待ち合って終了しない。shutdown 開始時に
     // セッションを閉じ、SSEを終わらせる。最大時間も付けて打ち切れるようにする。
     let service = BridgeService(app: app, router: bridgeRouter)
-    var groupConfiguration = ServiceGroupConfiguration(
-        services: [service],
-        gracefulShutdownSignals: [.sigterm, .sigint],
-        logger: app.logger
-    )
+    var groupConfiguration = ServiceGroupConfiguration(services: [service], gracefulShutdownSignals: [.sigterm, .sigint], logger: app.logger)
     groupConfiguration.maximumGracefulShutdownDuration = .seconds(15)
     let group = ServiceGroup(configuration: groupConfiguration)
     do {

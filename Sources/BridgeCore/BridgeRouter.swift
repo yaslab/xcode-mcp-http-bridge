@@ -67,11 +67,7 @@ public actor BridgeRouter {
 
     public func handle(_ request: MCP.HTTPRequest) async -> MCP.HTTPResponse {
         // セッション生成（上流起動）より前に Origin / Host を検証する。
-        if let rejection = originValidator.validate(
-            request, context: HTTPValidationContext(method: request.method))
-        {
-            return rejection
-        }
+        if let rejection = originValidator.validate(request, context: HTTPValidationContext(method: request.method)) { return rejection }
         await dropDeadSessionsIfNeeded()
         if let sessionID = request.headers.first(where: { $0.key.lowercased() == "mcp-session-id" })?
             .value
@@ -167,9 +163,7 @@ public actor BridgeRouter {
     }
 
     /// SSEストリーム終了時に処理中カウントを減らす。
-    private nonisolated func tracked(
-        _ response: MCP.HTTPResponse, sessionID: String, isNotificationStream: Bool
-    ) -> MCP.HTTPResponse {
+    private nonisolated func tracked(_ response: MCP.HTTPResponse, sessionID: String, isNotificationStream: Bool) -> MCP.HTTPResponse {
         guard case .stream(let events) = response.body else {
             Task {
                 await self.finished(sessionID: sessionID, isNotificationStream: isNotificationStream)
@@ -190,11 +184,7 @@ public actor BridgeRouter {
     /// 下流の読み取りに合わせた真のバックプレッシャーは組めない。
     /// 代わりにバッファに上限を設け、超過したらメッセージを黙って
     /// 落とさずエラーで明示的に終了する（クライアントは切断を検知できる）。
-    static func forward(
-        _ events: AsyncThrowingStream<Data, Swift.Error>,
-        limit: Int,
-        onFinish: @escaping @Sendable () async -> Void
-    ) -> AsyncThrowingStream<Data, Swift.Error> {
+    static func forward(_ events: AsyncThrowingStream<Data, Swift.Error>, limit: Int, onFinish: @escaping @Sendable () async -> Void) -> AsyncThrowingStream<Data, Swift.Error> {
         let (forwarded, continuation) = AsyncThrowingStream<Data, Swift.Error>.makeStream(
             bufferingPolicy: .bufferingOldest(limit))
         let forwarding = Task {

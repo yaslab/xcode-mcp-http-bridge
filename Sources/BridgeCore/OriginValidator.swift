@@ -25,11 +25,7 @@ public struct BridgeOriginValidator: HTTPRequestValidator {
     /// 待ち受けホスト名など、追加で許可する Host 名（小文字で保持）。
     public let extraAllowedHosts: Set<String>
 
-    private static let allowedHostNames: Set<String> = [
-        "localhost",
-        "host.containers.internal",
-        "host.docker.internal",
-    ]
+    private static let allowedHostNames: Set<String> = ["localhost", "host.containers.internal", "host.docker.internal"]
 
     public init(port: Int, extraAllowedHosts: [String] = []) {
         self.port = port
@@ -42,20 +38,12 @@ public struct BridgeOriginValidator: HTTPRequestValidator {
     {
         if let origin = request.value(forHeader: HTTPHeaderName.origin) {
             guard Self.isLoopbackOrigin(origin, port: port) else {
-                return .error(
-                    statusCode: 403,
-                    .invalidRequest("Forbidden: Origin not allowed"),
-                    sessionID: nil
-                )
+                return .error(statusCode: 403, .invalidRequest("Forbidden: Origin not allowed"), sessionID: nil)
             }
         }
         if let host = request.value(forHeader: HTTPHeaderName.host) {
             guard isAllowedHost(host) else {
-                return .error(
-                    statusCode: 421,
-                    .invalidRequest("Misdirected Request: Host header not allowed"),
-                    sessionID: nil
-                )
+                return .error(statusCode: 421, .invalidRequest("Misdirected Request: Host header not allowed"), sessionID: nil)
             }
         }
         return nil

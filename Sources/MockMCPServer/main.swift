@@ -19,87 +19,40 @@ await server.addTool(
     Tool(
         name: "echo_path",
         description: "Returns the given path",
-        inputSchema: [
-            "type": "object",
-            "properties": ["path": ["type": "string", "description": "Path to echo"]],
-            "required": ["path"],
-        ],
-        outputSchema: [
-            "type": "object",
-            "properties": ["path": ["type": "string"]],
-        ]
+        inputSchema: ["type": "object", "properties": ["path": ["type": "string", "description": "Path to echo"]], "required": ["path"]],
+        outputSchema: ["type": "object", "properties": ["path": ["type": "string"]]]
     )
 ) { arguments, _ in
     let path = arguments["path"]?.stringValue ?? ""
-    return CallTool.Result(
-        content: [.text("path is \(path)")],
-        structuredContent: .object(["path": .string(path)])
-    )
+    return CallTool.Result(content: [.text("path is \(path)")], structuredContent: .object(["path": .string(path)]))
 }
 
-await server.addTool(
-    Tool(
-        name: "add_dynamic_tool",
-        description: "Registers a new tool at runtime",
-        inputSchema: ["type": "object", "properties": [:]]
-    )
-) { _, _ in
-    await server.addTool(
-        Tool(
-            name: "dynamic_tool",
-            description: "Added at runtime",
-            inputSchema: ["type": "object", "properties": [:]]
-        )
-    ) { _, _ in
+await server.addTool(Tool(name: "add_dynamic_tool", description: "Registers a new tool at runtime", inputSchema: ["type": "object", "properties": [:]])) { _, _ in
+    await server.addTool(Tool(name: "dynamic_tool", description: "Added at runtime", inputSchema: ["type": "object", "properties": [:]])) { _, _ in
         .text("dynamic")
     }
     return .text("added")
 }
 
-await server.addTool(
-    Tool(
-        name: "die",
-        description: "Exits the mock server process",
-        inputSchema: ["type": "object", "properties": [:]]
-    )
-) { _, _ in
+await server.addTool(Tool(name: "die", description: "Exits the mock server process", inputSchema: ["type": "object", "properties": [:]])) { _, _ in
     // 上流が突然落ちた場合のブリッジの挙動をテストするため、即座に終了する。
     exit(0)
 }
 
-await server.addTool(
-    Tool(
-        name: "close_stderr",
-        description: "Closes stderr but keeps running",
-        inputSchema: ["type": "object", "properties": [:]]
-    )
-) { _, _ in
+await server.addTool(Tool(name: "close_stderr", description: "Closes stderr but keeps running", inputSchema: ["type": "object", "properties": [:]])) { _, _ in
     // stderr の EOF をプロセス終了と誤認しないことのテスト用。
     close(STDERR_FILENO)
     return .text("stderr closed")
 }
 
-await server.addTool(
-    Tool(
-        name: "progress_tool",
-        description: "Reports progress then returns",
-        inputSchema: ["type": "object", "properties": [:]]
-    )
-) { _, context in
+await server.addTool(Tool(name: "progress_tool", description: "Reports progress then returns", inputSchema: ["type": "object", "properties": [:]])) { _, context in
     try await context.reportProgress(0.5, total: 1.0, message: "halfway /mock/path")
     try await context.reportProgress(1.0, total: 1.0, message: "done")
     return .text("progress done")
 }
 
 await server.addTool(
-    Tool(
-        name: "slow_tool",
-        description: "Sleeps for the given seconds",
-        inputSchema: [
-            "type": "object",
-            "properties": ["seconds": ["type": "number"]],
-        ]
-    )
+    Tool(name: "slow_tool", description: "Sleeps for the given seconds", inputSchema: ["type": "object", "properties": ["seconds": ["type": "number"]]])
 ) { arguments, _ in
     let seconds =
         arguments["seconds"]?.doubleValue

@@ -42,19 +42,11 @@ final class BridgeIntegrationTests: XCTestCase {
         return BridgeRouter(config: config, audit: AuditLog(path: nil))
     }
 
-    private func post(
-        _ router: BridgeRouter, body: String, sessionID: String? = nil, origin: String? = nil
-    ) async -> MCP.HTTPResponse {
-        var headers = [
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-            "Host": "127.0.0.1:18765",
-        ]
+    private func post(_ router: BridgeRouter, body: String, sessionID: String? = nil, origin: String? = nil) async -> MCP.HTTPResponse {
+        var headers = ["Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Host": "127.0.0.1:18765"]
         if let sessionID { headers["Mcp-Session-Id"] = sessionID }
         if let origin { headers["Origin"] = origin }
-        return await router.handle(
-            MCP.HTTPRequest(method: "POST", headers: headers, body: Data(body.utf8), path: "/mcp")
-        )
+        return await router.handle(MCP.HTTPRequest(method: "POST", headers: headers, body: Data(body.utf8), path: "/mcp"))
     }
 
     /// SSEストリーム応答から JSON-RPC メッセージ本文を取り出す。
@@ -92,11 +84,7 @@ final class BridgeIntegrationTests: XCTestCase {
         XCTAssertEqual(response.statusCode, 200)
         let sessionID = try XCTUnwrap(response.headers[HTTPHeaderName.sessionID])
         _ = try await Self.collectMessages(response)
-        _ = await post(
-            router,
-            body: #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-            sessionID: sessionID
-        )
+        _ = await post(router, body: #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, sessionID: sessionID)
         return sessionID
     }
 
@@ -112,26 +100,12 @@ final class BridgeIntegrationTests: XCTestCase {
     }
 
     /// GETで通知待ちSSE接続を開く。応答を保持している間ストリームは開いたまま。
-    private func openNotificationStream(
-        _ router: BridgeRouter, sessionID: String
-    ) async -> MCP.HTTPResponse {
-        await router.handle(
-            MCP.HTTPRequest(
-                method: "GET",
-                headers: [
-                    "Accept": "text/event-stream",
-                    "Host": "127.0.0.1:18765",
-                    "Mcp-Session-Id": sessionID,
-                ],
-                path: "/mcp"
-            )
-        )
+    private func openNotificationStream(_ router: BridgeRouter, sessionID: String) async -> MCP.HTTPResponse {
+        await router.handle(MCP.HTTPRequest(method: "GET", headers: ["Accept": "text/event-stream", "Host": "127.0.0.1:18765", "Mcp-Session-Id": sessionID], path: "/mcp"))
     }
 
     /// 条件が満たされるまで待つ（固定sleepの置き換え）。
-    private func waitUntil(
-        timeoutSeconds: Double = 5, _ condition: () async -> Bool
-    ) async throws {
+    private func waitUntil(timeoutSeconds: Double = 5, _ condition: () async -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if await condition() { return }
@@ -157,19 +131,11 @@ final class BridgeIntegrationTests: XCTestCase {
         XCTAssertTrue(initMessages.contains { $0.contains("xcode-mcp-http-bridge") }, "\(initMessages)")
 
         // notifications/initialized
-        let initialized = await post(
-            router,
-            body: #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-            sessionID: sessionID
-        )
+        let initialized = await post(router, body: #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, sessionID: sessionID)
         XCTAssertEqual(initialized.statusCode, 202)
 
         // tools/list
-        let listResponse = await post(
-            router,
-            body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
-            sessionID: sessionID
-        )
+        let listResponse = await post(router, body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#, sessionID: sessionID)
         XCTAssertEqual(listResponse.statusCode, 200)
         let listMessages = try await Self.collectMessages(listResponse)
         XCTAssertTrue(listMessages.contains { $0.contains("echo_path") }, "\(listMessages)")
@@ -188,13 +154,7 @@ final class BridgeIntegrationTests: XCTestCase {
         XCTAssertFalse(callBody.contains("/Users/me/foo"), callBody)
 
         // DELETE でセッションを閉じる
-        let deleteResponse = await router.handle(
-            MCP.HTTPRequest(
-                method: "DELETE",
-                headers: ["Host": "127.0.0.1:18765", "Mcp-Session-Id": sessionID],
-                path: "/mcp"
-            )
-        )
+        let deleteResponse = await router.handle(MCP.HTTPRequest(method: "DELETE", headers: ["Host": "127.0.0.1:18765", "Mcp-Session-Id": sessionID], path: "/mcp"))
         XCTAssertEqual(deleteResponse.statusCode, 200)
     }
 
@@ -208,20 +168,11 @@ final class BridgeIntegrationTests: XCTestCase {
         let initResponse = await post(router, body: initBody)
         let sessionID = try XCTUnwrap(initResponse.headers[HTTPHeaderName.sessionID])
         _ = try await Self.collectMessages(initResponse)
-        _ = await post(
-            router,
-            body: #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-            sessionID: sessionID
-        )
+        _ = await post(router, body: #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, sessionID: sessionID)
 
         // 上流を落とす。応答がエラーでもストリームが閉じなくてもよいので、
         // 一定時間だけ待って打ち切る。
-        let dieResponse = await post(
-            router,
-            body:
-                #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"die","arguments":{}}}"#,
-            sessionID: sessionID
-        )
+        let dieResponse = await post(router, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"die","arguments":{}}}"#, sessionID: sessionID)
         _ = await withTaskGroup(of: [String].self) { group in
             group.addTask { (try? await Self.collectMessages(dieResponse)) ?? [] }
             group.addTask {
@@ -257,29 +208,16 @@ final class BridgeIntegrationTests: XCTestCase {
         XCTAssertEqual(initResponse.statusCode, 200)
         let sessionID = try XCTUnwrap(initResponse.headers[HTTPHeaderName.sessionID])
         _ = try await Self.collectMessages(initResponse)
-        _ = await post(
-            router,
-            body: #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-            sessionID: sessionID
-        )
+        _ = await post(router, body: #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, sessionID: sessionID)
 
-        let listResponse = await post(
-            router,
-            body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
-            sessionID: sessionID
-        )
+        let listResponse = await post(router, body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#, sessionID: sessionID)
         let listBody = try await Self.collectMessages(listResponse).joined(separator: "\n")
         XCTAssertTrue(listBody.contains("echo_path"), listBody)
         XCTAssertFalse(listBody.contains("\"die\""), listBody)
         XCTAssertFalse(listBody.contains("add_dynamic_tool"), listBody)
 
         // 許可されていないツールへの call はエラーで弾かれる
-        let deniedResponse = await post(
-            router,
-            body:
-                #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"die","arguments":{}}}"#,
-            sessionID: sessionID
-        )
+        let deniedResponse = await post(router, body: #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"die","arguments":{}}}"#, sessionID: sessionID)
         let deniedBody = try await Self.collectMessages(deniedResponse).joined(separator: "\n")
         XCTAssertTrue(deniedBody.contains("error"), deniedBody)
         XCTAssertTrue(deniedBody.contains("Tool not allowed: die"), deniedBody)
@@ -315,13 +253,7 @@ final class BridgeIntegrationTests: XCTestCase {
         XCTAssertEqual(third.statusCode, 503)
 
         // 片方を DELETE すれば枠が空き、新規 initialize できる
-        let deleteResponse = await router.handle(
-            MCP.HTTPRequest(
-                method: "DELETE",
-                headers: ["Host": "127.0.0.1:18765", "Mcp-Session-Id": first],
-                path: "/mcp"
-            )
-        )
+        let deleteResponse = await router.handle(MCP.HTTPRequest(method: "DELETE", headers: ["Host": "127.0.0.1:18765", "Mcp-Session-Id": first], path: "/mcp"))
         XCTAssertEqual(deleteResponse.statusCode, 200)
         let reopened = try await openSession(router)
         XCTAssertNotEqual(reopened, first)
@@ -337,12 +269,7 @@ final class BridgeIntegrationTests: XCTestCase {
         let survivor = try await openSession(router)
 
         // 片方の上流を落とす
-        let dieResponse = await post(
-            router,
-            body:
-                #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"die","arguments":{}}}"#,
-            sessionID: dying
-        )
+        let dieResponse = await post(router, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"die","arguments":{}}}"#, sessionID: dying)
         _ = await withTaskGroup(of: [String].self) { group in
             group.addTask { (try? await Self.collectMessages(dieResponse)) ?? [] }
             group.addTask {
@@ -393,11 +320,7 @@ final class BridgeIntegrationTests: XCTestCase {
         await router.reapIdle()
 
         // 旧セッションは解放され、新規 initialize が上限に当たらない。
-        let stale = await post(
-            router,
-            body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
-            sessionID: sessionID
-        )
+        let stale = await post(router, body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#, sessionID: sessionID)
         XCTAssertEqual(stale.statusCode, 404)
         let reopened = try await openSession(router)
         XCTAssertNotEqual(reopened, sessionID)
@@ -413,12 +336,7 @@ final class BridgeIntegrationTests: XCTestCase {
         let stream = await openNotificationStream(router, sessionID: sessionID)
         XCTAssertEqual(stream.statusCode, 200)
 
-        let dieResponse = await post(
-            router,
-            body:
-                #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"die","arguments":{}}}"#,
-            sessionID: sessionID
-        )
+        let dieResponse = await post(router, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"die","arguments":{}}}"#, sessionID: sessionID)
         _ = await withTaskGroup(of: [String].self) { group in
             group.addTask { (try? await Self.collectMessages(dieResponse)) ?? [] }
             group.addTask {
@@ -467,12 +385,7 @@ final class BridgeIntegrationTests: XCTestCase {
         defer { Task { await router.shutdown() } }
 
         let sessionID = try await openSession(router)
-        let closeResponse = await post(
-            router,
-            body:
-                #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"close_stderr","arguments":{}}}"#,
-            sessionID: sessionID
-        )
+        let closeResponse = await post(router, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"close_stderr","arguments":{}}}"#, sessionID: sessionID)
         XCTAssertEqual(closeResponse.statusCode, 200)
         _ = try await Self.collectMessages(closeResponse)
         // stderr の EOF がブリッジ側に届くまで待つ。
@@ -489,21 +402,12 @@ final class BridgeIntegrationTests: XCTestCase {
         defer { Task { await router.shutdown() } }
 
         let sessionID = try await openSession(router)
-        let addResponse = await post(
-            router,
-            body:
-                #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_dynamic_tool","arguments":{}}}"#,
-            sessionID: sessionID
-        )
+        let addResponse = await post(router, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_dynamic_tool","arguments":{}}}"#, sessionID: sessionID)
         XCTAssertEqual(addResponse.statusCode, 200)
         _ = try await Self.collectMessages(addResponse)
         var listBody = ""
         try await waitUntil {
-            let listResponse = await self.post(
-                router,
-                body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
-                sessionID: sessionID
-            )
+            let listResponse = await self.post(router, body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#, sessionID: sessionID)
             listBody = (try? await Self.collectMessages(listResponse))?.joined(separator: "\n") ?? ""
             return listBody.contains("dynamic_tool")
         }
@@ -556,11 +460,7 @@ final class BridgeIntegrationTests: XCTestCase {
         await router.start()
         defer { Task { await router.shutdown() } }
         let sessionID = try await openSession(router)
-        let listResponse = await post(
-            router,
-            body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
-            sessionID: sessionID
-        )
+        let listResponse = await post(router, body: #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#, sessionID: sessionID)
         XCTAssertEqual(listResponse.statusCode, 200)
         let listBody = try await Self.collectMessages(listResponse).joined(separator: "\n")
         XCTAssertTrue(
@@ -575,11 +475,7 @@ final class BridgeIntegrationTests: XCTestCase {
         let response = await router.handle(
             MCP.HTTPRequest(
                 method: "POST",
-                headers: [
-                    "Content-Type": "text/plain",
-                    "Accept": "application/json, text/event-stream",
-                    "Host": "127.0.0.1:18765",
-                ],
+                headers: ["Content-Type": "text/plain", "Accept": "application/json, text/event-stream", "Host": "127.0.0.1:18765"],
                 body: Data(Self.initializeBody.utf8), path: "/mcp"))
         XCTAssertTrue((400..<500).contains(response.statusCode), "\(response.statusCode)")
     }
@@ -597,12 +493,7 @@ final class BridgeIntegrationTests: XCTestCase {
         await router.start()
         defer { Task { await router.shutdown() } }
         let sessionID = try await openSession(router)
-        let response = await post(
-            router,
-            body:
-                #"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"slow_tool","arguments":{"seconds":3}}}"#,
-            sessionID: sessionID
-        )
+        let response = await post(router, body: #"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"slow_tool","arguments":{"seconds":3}}}"#, sessionID: sessionID)
         XCTAssertEqual(response.statusCode, 200)
         if case .stream(let events) = response.body {
             let reading = Task {
@@ -630,12 +521,7 @@ final class BridgeIntegrationTests: XCTestCase {
         let stream = await router.handle(
             MCP.HTTPRequest(
                 method: "GET",
-                headers: [
-                    "Accept": "text/event-stream",
-                    "Host": "127.0.0.1:18765",
-                    "Mcp-Session-Id": sessionID,
-                    "Last-Event-ID": "n1_1",
-                ],
+                headers: ["Accept": "text/event-stream", "Host": "127.0.0.1:18765", "Mcp-Session-Id": sessionID, "Last-Event-ID": "n1_1"],
                 path: "/mcp"))
         XCTAssertEqual(stream.statusCode, 200)
         await router.reapIdle()
@@ -658,12 +544,7 @@ final class BridgeIntegrationTests: XCTestCase {
         await router.start()
         defer { Task { await router.shutdown() } }
         let sessionID = try await openSession(router)
-        let response = await post(
-            router,
-            body:
-                #"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"slow_tool","arguments":{"seconds":5}}}"#,
-            sessionID: sessionID
-        )
+        let response = await post(router, body: #"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"slow_tool","arguments":{"seconds":5}}}"#, sessionID: sessionID)
         XCTAssertEqual(response.statusCode, 200)
         let reading = Task {
             if case .stream(let events) = response.body {
@@ -671,12 +552,7 @@ final class BridgeIntegrationTests: XCTestCase {
             }
         }
         try await Task.sleep(for: .milliseconds(300))
-        _ = await post(
-            router,
-            body:
-                #"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":11,"reason":"test"}}"#,
-            sessionID: sessionID
-        )
+        _ = await post(router, body: #"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":11,"reason":"test"}}"#, sessionID: sessionID)
         let body = try await callEcho(router, sessionID: sessionID)
         XCTAssertTrue(body.contains("/workspaces/foo/App.xcodeproj"), body)
         reading.cancel()

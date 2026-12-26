@@ -39,14 +39,7 @@ public actor BridgeSession {
     /// actorを経由せず同期的に読める（ルーターの削除判定をawaitなしで行うため）。
     public nonisolated var isUpstreamRunning: Bool { upstream.isRunning }
 
-    private init(
-        server: Server,
-        transport: StatefulHTTPServerTransport,
-        upstream: UpstreamConnection,
-        mapper: PathMapper,
-        toolFilter: ToolFilter,
-        audit: AuditLog
-    ) {
+    private init(server: Server, transport: StatefulHTTPServerTransport, upstream: UpstreamConnection, mapper: PathMapper, toolFilter: ToolFilter, audit: AuditLog) {
         self.server = server
         self.transport = transport
         self.upstream = upstream
@@ -76,10 +69,7 @@ public actor BridgeSession {
                 SessionValidator(),
             ]
         )
-        let session = BridgeSession(
-            server: server, transport: transport, upstream: upstream, mapper: mapper,
-            toolFilter: config.toolFilter, audit: audit
-        )
+        let session = BridgeSession(server: server, transport: transport, upstream: upstream, mapper: mapper, toolFilter: config.toolFilter, audit: audit)
         do {
             // ツール0件のまま開始しても tools/list が「メソッドなし」にならないよう、
             // ダミーを登録して既定ハンドラーを入れさせ、すぐ外す。
@@ -172,16 +162,9 @@ public actor BridgeSession {
                 let mappedArguments = arguments.mapValues { mapper.mapValueToHost($0) }
                 let started = Date()
                 let callID = UUID().uuidString
-                var auditFields: [String: String] = [
-                    "tool": toolName,
-                    "call": callID,
-                    "requestID": String(describing: context.requestID),
-                ]
+                var auditFields: [String: String] = ["tool": toolName, "call": callID, "requestID": String(describing: context.requestID)]
                 if let sessionID = sessionIDBox.get() { auditFields["session"] = sessionID }
-                await audit.log(
-                    event: "tool_call",
-                    fields: auditFields.merging(["arguments": Self.jsonString(mappedArguments)]) { $1 }
-                )
+                await audit.log(event: "tool_call", fields: auditFields.merging(["arguments": Self.jsonString(mappedArguments)]) { $1 })
                 // 進捗通知の中継。下流のトークンをそのまま使わず、呼び出しごとに
                 // 上流用トークンを発行して引き当てる（衝突回避）。
                 var upstreamToken: ProgressToken?
@@ -200,22 +183,14 @@ public actor BridgeSession {
                     await self?.toolFinished()
                     await audit.log(
                         event: "tool_result",
-                        fields: auditFields.merging([
-                            "isError": String(result.isError),
-                            "durationMs": String(Int(Date().timeIntervalSince(started) * 1000)),
-                        ]) { $1 }
+                        fields: auditFields.merging(["isError": String(result.isError), "durationMs": String(Int(Date().timeIntervalSince(started) * 1000))]) { $1 }
                     )
                     return mapper.mapResultToContainer(result, toolName: toolName)
                 } catch is CancellationError {
                     counter.decrement()
                     if let upstreamToken { await self?.unregisterProgressContext(upstreamToken) }
                     await self?.toolFinished()
-                    await audit.log(
-                        event: "tool_cancelled",
-                        fields: auditFields.merging([
-                            "durationMs": String(Int(Date().timeIntervalSince(started) * 1000))
-                        ]) { $1 }
-                    )
+                    await audit.log(event: "tool_cancelled", fields: auditFields.merging(["durationMs": String(Int(Date().timeIntervalSince(started) * 1000))]) { $1 })
                     throw CancellationError()
                 } catch {
                     counter.decrement()
@@ -223,27 +198,16 @@ public actor BridgeSession {
                     await self?.toolFinished()
                     await audit.log(
                         event: "tool_error",
-                        fields: auditFields.merging([
-                            "error": String(describing: error),
-                            "durationMs": String(Int(Date().timeIntervalSince(started) * 1000)),
-                        ]) { $1 }
+                        fields: auditFields.merging(["error": String(describing: error), "durationMs": String(Int(Date().timeIntervalSince(started) * 1000))]) { $1 }
                     )
                     throw mapper.mapErrorToContainer(error)
                 }
             }
         }
-        await audit.log(
-            event: "tools_synced",
-            fields: [
-                "count": String(tools.count),
-                "filteredOut": String(upstreamCount - tools.count),
-            ]
-        )
+        await audit.log(event: "tools_synced", fields: ["count": String(tools.count), "filteredOut": String(upstreamCount - tools.count)])
     }
 
-    private func registerProgressContext(
-        _ token: ProgressToken, context: Server.HandlerContext
-    ) {
+    private func registerProgressContext(_ token: ProgressToken, context: Server.HandlerContext) {
         progressContexts[token] = context
     }
 
@@ -291,19 +255,13 @@ public actor BridgeSession {
             if let sessionID = sessionIDBox.get() { fields["session"] = sessionID }
             if let id = denied.id { fields["requestID"] = String(describing: id) }
             await audit.log(event: "tool_denied", fields: fields)
-            return .error(
-                statusCode: 200,
-                .invalidParams("Tool not allowed: \(denied.name)"),
-                id: denied.id
-            )
+            return .error(statusCode: 200, .invalidParams("Tool not allowed: \(denied.name)"), id: denied.id)
         }
         return await transport.handleRequest(request)
     }
 
     /// tools/call で許可されていないツール名とリクエストIDを取り出す。
-    private static func deniedToolCall(
-        _ body: Data?, filter: ToolFilter
-    ) -> (name: String, id: MCP.ID?)? {
+    private static func deniedToolCall(_ body: Data?, filter: ToolFilter) -> (name: String, id: MCP.ID?)? {
         guard let body,
             let message = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
             message["method"] as? String == "tools/call",

@@ -4,10 +4,7 @@ import XCTest
 @testable import BridgeCore
 
 final class PathMapperTests: XCTestCase {
-    private let mapper = PathMapper(mappings: [
-        PathMapping(from: "/workspaces/foo", to: "/Users/me/foo"),
-        PathMapping(from: "/workspaces", to: "/Users/me"),
-    ])
+    private let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo"), PathMapping(from: "/workspaces", to: "/Users/me")])
 
     func testMapToHost() {
         XCTAssertEqual(mapper.mapToHost("/workspaces/foo"), "/Users/me/foo")
@@ -24,31 +21,16 @@ final class PathMapperTests: XCTestCase {
     }
 
     func testMapValue() {
-        let value: Value = .object([
-            "path": .string("/workspaces/foo/a.swift"),
-            "list": .array([.string("/workspaces/foo/b.swift"), .int(3)]),
-        ])
+        let value: Value = .object(["path": .string("/workspaces/foo/a.swift"), "list": .array([.string("/workspaces/foo/b.swift"), .int(3)])])
         let mapped = mapper.mapValueToHost(value)
-        XCTAssertEqual(
-            mapped,
-            .object([
-                "path": .string("/Users/me/foo/a.swift"),
-                "list": .array([.string("/Users/me/foo/b.swift"), .int(3)]),
-            ])
-        )
+        XCTAssertEqual(mapped, .object(["path": .string("/Users/me/foo/a.swift"), "list": .array([.string("/Users/me/foo/b.swift"), .int(3)])]))
     }
 
     func testMapResult() {
-        let result = CallTool.Result(
-            content: [.text("built /Users/me/foo/App.xcodeproj")],
-            structuredContent: .object(["path": .string("/Users/me/foo/App.xcodeproj")])
-        )
+        let result = CallTool.Result(content: [.text("built /Users/me/foo/App.xcodeproj")], structuredContent: .object(["path": .string("/Users/me/foo/App.xcodeproj")]))
         let mapped = mapper.mapResultToContainer(result)
         XCTAssertEqual(mapped.content.first?.textValue, "built /workspaces/foo/App.xcodeproj")
-        XCTAssertEqual(
-            mapped.structuredContent,
-            .object(["path": .string("/workspaces/foo/App.xcodeproj")])
-        )
+        XCTAssertEqual(mapped.structuredContent, .object(["path": .string("/workspaces/foo/App.xcodeproj")]))
     }
 
     func testTrailingSlashNormalized() {
@@ -105,16 +87,9 @@ final class ConfigTests: XCTestCase {
 
 final class PathMapperBoundaryTests: XCTestCase {
     func testTextPartialPrefixNotReplaced() {
-        let mapper = PathMapper(mappings: [
-            PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")
-        ])
-        let result = mapper.mapResultToContainer(
-            CallTool.Result(content: [.text("built /Users/me/foobar and /Users/me/foo/App.xcodeproj")])
-        )
-        XCTAssertEqual(
-            result.content.first?.textValue,
-            "built /Users/me/foobar and /workspaces/foo/App.xcodeproj"
-        )
+        let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")])
+        let result = mapper.mapResultToContainer(CallTool.Result(content: [.text("built /Users/me/foobar and /Users/me/foo/App.xcodeproj")]))
+        XCTAssertEqual(result.content.first?.textValue, "built /Users/me/foobar and /workspaces/foo/App.xcodeproj")
     }
 
     func testRootMapping() {
@@ -127,51 +102,31 @@ final class PathMapperBoundaryTests: XCTestCase {
     }
 
     func testLongestPrefixWinsRegardlessOfOrder() {
-        let mapper = PathMapper(mappings: [
-            PathMapping(from: "/workspaces", to: "/Users/me"),
-            PathMapping(from: "/workspaces/foo", to: "/Volumes/foo"),
-        ])
+        let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces", to: "/Users/me"), PathMapping(from: "/workspaces/foo", to: "/Volumes/foo")])
         XCTAssertEqual(mapper.mapToHost("/workspaces/foo/a"), "/Volumes/foo/a")
         XCTAssertEqual(mapper.mapToContainer("/Volumes/foo/a"), "/workspaces/foo/a")
     }
 
     func testTrailingSlashInInput() {
-        let mapper = PathMapper(mappings: [
-            PathMapping(from: "/workspaces/foo/", to: "/Users/me/foo/")
-        ])
+        let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/foo/", to: "/Users/me/foo/")])
         XCTAssertEqual(mapper.mapToHost("/workspaces/foo/"), "/Users/me/foo/")
     }
 
     func testTextMappingDoesNotChain() {
         // /workspace -> /Users/me/project と /container -> /workspace のように
         // 変換結果が別のマッピング対象になっても連鎖変換しない。
-        let mapper = PathMapper(mappings: [
-            PathMapping(from: "/workspace", to: "/Users/me/project"),
-            PathMapping(from: "/container", to: "/workspace"),
-        ])
+        let mapper = PathMapper(mappings: [PathMapping(from: "/workspace", to: "/Users/me/project"), PathMapping(from: "/container", to: "/workspace")])
         let result = mapper.mapResultToContainer(
-            CallTool.Result(
-                content: [.text("built /Users/me/project/App.swift")],
-                structuredContent: .object(["path": .string("/Users/me/project/App.swift")])
-            )
+            CallTool.Result(content: [.text("built /Users/me/project/App.swift")], structuredContent: .object(["path": .string("/Users/me/project/App.swift")]))
         )
         XCTAssertEqual(result.content.first?.textValue, "built /workspace/App.swift")
         // テキストと structuredContent で結果が一致する。
-        XCTAssertEqual(
-            result.structuredContent,
-            .object(["path": .string("/workspace/App.swift")])
-        )
+        XCTAssertEqual(result.structuredContent, .object(["path": .string("/workspace/App.swift")]))
     }
 
     func testTextMappingMultipleOccurrences() {
-        let mapper = PathMapper(mappings: [
-            PathMapping(from: "/workspaces/foo", to: "/Users/me/foo"),
-            PathMapping(from: "/workspaces", to: "/Users/me"),
-        ])
-        let result = mapper.mapResultToContainer(
-            CallTool.Result(
-                content: [.text("/Users/me/foo/a.swift and /Users/me/other/b.swift")])
-        )
+        let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo"), PathMapping(from: "/workspaces", to: "/Users/me")])
+        let result = mapper.mapResultToContainer(CallTool.Result(content: [.text("/Users/me/foo/a.swift and /Users/me/other/b.swift")]))
         XCTAssertEqual(
             result.content.first?.textValue,
             "/workspaces/foo/a.swift and /workspaces/other/b.swift")
@@ -199,10 +154,7 @@ final class ConfigValidationTests: XCTestCase {
 
     func testDuplicatePathMappingRejected() {
         var config = BridgeConfig()
-        config.pathMappings = [
-            PathMapping(from: "/workspaces/foo", to: "/Users/me/foo"),
-            PathMapping(from: "/workspaces/foo/", to: "/Users/me/bar"),
-        ]
+        config.pathMappings = [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo"), PathMapping(from: "/workspaces/foo/", to: "/Users/me/bar")]
         XCTAssertThrowsError(try config.validate())
     }
 
@@ -244,9 +196,7 @@ final class PathMapperReviewTests: XCTestCase {
     }
 
     func testSentencePeriod() {
-        let mapper = PathMapper(mappings: [
-            PathMapping(from: "/workspaces/app", to: "/Users/me/foo")
-        ])
+        let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/app", to: "/Users/me/foo")])
         XCTAssertEqual(text(mapper, "Opened /Users/me/foo."), "Opened /workspaces/app.")
         XCTAssertEqual(text(mapper, "/Users/me/foo.swift"), "/Users/me/foo.swift")
     }
@@ -266,9 +216,7 @@ final class PathMapperReviewTests: XCTestCase {
     }
 
     func testStructuredEmbeddedPath() {
-        let mapper = PathMapper(mappings: [
-            PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")
-        ])
+        let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")])
         let result = mapper.mapResultToContainer(
             CallTool.Result(
                 content: [.text("error at /Users/me/foo/A.swift:10")],
@@ -279,9 +227,7 @@ final class PathMapperReviewTests: XCTestCase {
     }
 
     func testFileURIArgumentsAndResourceLink() {
-        let mapper = PathMapper(mappings: [
-            PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")
-        ])
+        let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")])
         XCTAssertEqual(
             mapper.mapToHost("file:///workspaces/foo/A.swift"), "file:///Users/me/foo/A.swift")
         let result = mapper.mapResultToContainer(
@@ -296,9 +242,7 @@ final class PathMapperReviewTests: XCTestCase {
     }
 
     func testErrorMessageMapped() {
-        let mapper = PathMapper(mappings: [
-            PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")
-        ])
+        let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")])
         let mapped = mapper.mapErrorToContainer(
             MCPError.internalError("failed at /Users/me/foo/A.swift"))
         XCTAssertTrue(String(describing: mapped).contains("/workspaces/foo/A.swift"))

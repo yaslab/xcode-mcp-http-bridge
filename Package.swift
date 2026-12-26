@@ -3,9 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "xcode-mcp-http-bridge",
-    platforms: [
-        .macOS(.v27)
-    ],
+    platforms: [.macOS(.v27)],
     products: [
         .executable(name: "xcode-mcp-http-bridge", targets: ["xcode-mcp-http-bridge"]),
         .executable(name: "MockMCPServer", targets: ["MockMCPServer"]),
@@ -42,19 +40,10 @@ let package = Package(
             ],
             swiftSettings: [.enableUpcomingFeature("ApproachableConcurrency")]
         ),
-        .executableTarget(
-            name: "MockMCPServer",
-            dependencies: [
-                .product(name: "MCP", package: "swift-sdk")
-            ],
-            swiftSettings: [.enableUpcomingFeature("ApproachableConcurrency")]
-        ),
+        .executableTarget(name: "MockMCPServer", dependencies: [.product(name: "MCP", package: "swift-sdk")], swiftSettings: [.enableUpcomingFeature("ApproachableConcurrency")]),
         .testTarget(
             name: "BridgeCoreTests",
-            dependencies: [
-                "BridgeCore",
-                .product(name: "MCP", package: "swift-sdk"),
-            ],
+            dependencies: ["BridgeCore", .product(name: "MCP", package: "swift-sdk")],
             swiftSettings: [.enableUpcomingFeature("ApproachableConcurrency")]
         ),
     ]

@@ -36,10 +36,7 @@ final class ToolFilterTests: XCTestCase {
     }
 
     func testDeniedTakesPrecedence() {
-        let filter = ToolFilter(
-            allowedTools: ["Xcode*", "BuildProject"],
-            deniedTools: ["XcodeListWindows", "Build*"]
-        )
+        let filter = ToolFilter(allowedTools: ["Xcode*", "BuildProject"], deniedTools: ["XcodeListWindows", "Build*"])
         XCTAssertTrue(filter.isAllowed("XcodeOpenWorkspace"))
         XCTAssertFalse(filter.isAllowed("XcodeListWindows"))
         XCTAssertFalse(filter.isAllowed("BuildProject"))
