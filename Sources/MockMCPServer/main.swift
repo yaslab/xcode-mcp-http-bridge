@@ -8,61 +8,61 @@ import MCP
 let server = Server(name: "mock-mcp-server", version: "0.1.0")
 
 await server.addTool(
-    Tool(
-        name: "echo_path",
-        description: "Returns the given path",
-        inputSchema: [
-            "type": "object",
-            "properties": ["path": ["type": "string", "description": "Path to echo"]],
-            "required": ["path"],
-        ],
-        outputSchema: [
-            "type": "object",
-            "properties": ["path": ["type": "string"]],
-        ]
-    )
+  Tool(
+    name: "echo_path",
+    description: "Returns the given path",
+    inputSchema: [
+      "type": "object",
+      "properties": ["path": ["type": "string", "description": "Path to echo"]],
+      "required": ["path"],
+    ],
+    outputSchema: [
+      "type": "object",
+      "properties": ["path": ["type": "string"]],
+    ]
+  )
 ) { arguments, _ in
-    let path = arguments["path"]?.stringValue ?? ""
-    return CallTool.Result(
-        content: [.text("path is \(path)")],
-        structuredContent: .object(["path": .string(path)])
-    )
+  let path = arguments["path"]?.stringValue ?? ""
+  return CallTool.Result(
+    content: [.text("path is \(path)")],
+    structuredContent: .object(["path": .string(path)])
+  )
 }
 
 await server.addTool(
-    Tool(
-        name: "add_dynamic_tool",
-        description: "Registers a new tool at runtime",
-        inputSchema: ["type": "object", "properties": [:]]
-    )
+  Tool(
+    name: "add_dynamic_tool",
+    description: "Registers a new tool at runtime",
+    inputSchema: ["type": "object", "properties": [:]]
+  )
 ) { _, _ in
-    await server.addTool(
-        Tool(
-            name: "dynamic_tool",
-            description: "Added at runtime",
-            inputSchema: ["type": "object", "properties": [:]]
-        )
-    ) { _, _ in
-        .text("dynamic")
-    }
-    return .text("added")
+  await server.addTool(
+    Tool(
+      name: "dynamic_tool",
+      description: "Added at runtime",
+      inputSchema: ["type": "object", "properties": [:]]
+    )
+  ) { _, _ in
+    .text("dynamic")
+  }
+  return .text("added")
 }
 
 await server.addTool(
-    Tool(
-        name: "die",
-        description: "Exits the mock server process",
-        inputSchema: ["type": "object", "properties": [:]]
-    )
+  Tool(
+    name: "die",
+    description: "Exits the mock server process",
+    inputSchema: ["type": "object", "properties": [:]]
+  )
 ) { _, _ in
-    // 上流が突然落ちた場合のブリッジの挙動をテストするため、即座に終了する。
-    exit(0)
+  // 上流が突然落ちた場合のブリッジの挙動をテストするため、即座に終了する。
+  exit(0)
 }
 
 try await server.start(transport: StdioTransport())
 do {
-    try await server.waitUntilFinished()
+  try await server.waitUntilFinished()
 } catch {
-    FileHandle.standardError.write(Data("mock-mcp-server: \(error)\n".utf8))
-    exit(1)
+  FileHandle.standardError.write(Data("mock-mcp-server: \(error)\n".utf8))
+  exit(1)
 }
