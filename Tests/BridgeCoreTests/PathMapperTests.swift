@@ -166,7 +166,8 @@ struct ConfigValidationTests {
         config.maxSessions = 2
         #expect(throws: Never.self) { try config.validate() }
         let decoded = try JSONDecoder().decode(
-            BridgeConfig.self, from: Data(#"{"maxSessions": 7}"#.utf8))
+            BridgeConfig.self, from: Data(#"{"maxSessions": 7}"#.utf8)
+        )
         #expect(decoded.maxSessions == 7)
         let defaulted = try JSONDecoder().decode(BridgeConfig.self, from: Data("{}".utf8))
         #expect(defaulted.maxSessions == 4)
@@ -206,7 +207,9 @@ struct PathMapperReviewTests {
         let result = mapper.mapResultToContainer(
             CallTool.Result(
                 content: [.text("/foo/bar")],
-                structuredContent: .object(["error": .string("error at /foo/bar:10")])))
+                structuredContent: .object(["error": .string("error at /foo/bar:10")])
+            )
+        )
         #expect(result.content.first?.textValue == "/workspaces/app/foo/bar")
         #expect(result.structuredContent == .object(["error": .string("error at /workspaces/app/foo/bar:10")]))
     }
@@ -226,7 +229,9 @@ struct PathMapperReviewTests {
         let result = mapper.mapResultToContainer(
             CallTool.Result(
                 content: [.text(input)],
-                structuredContent: .object(["path": .string(input)])))
+                structuredContent: .object(["path": .string(input)])
+            )
+        )
         #expect(result.content.first?.textValue == "/Sources/App.swift")
         #expect(result.structuredContent == .object(["path": .string("/Sources/App.swift")]))
     }
@@ -236,7 +241,9 @@ struct PathMapperReviewTests {
         let result = mapper.mapResultToContainer(
             CallTool.Result(
                 content: [.text("error at /Users/me/foo/A.swift:10")],
-                structuredContent: .object(["error": .string("error at /Users/me/foo/A.swift:10")])))
+                structuredContent: .object(["error": .string("error at /Users/me/foo/A.swift:10")])
+            )
+        )
         #expect(result.structuredContent == .object(["error": .string("error at /workspaces/foo/A.swift:10")]))
     }
 
@@ -257,19 +264,23 @@ struct PathMapperReviewTests {
     @Test func errorMessageMapped() {
         let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")])
         let mapped = mapper.mapErrorToContainer(
-            MCPError.internalError("failed at /Users/me/foo/A.swift"))
+            MCPError.internalError("failed at /Users/me/foo/A.swift")
+        )
         #expect(String(describing: mapped).contains("/workspaces/foo/A.swift"))
     }
 
     @Test func disableResultTextMapping() {
         let mapper = PathMapper(
             mappings: [PathMapping(from: "/workspaces/foo", to: "/Users/me/foo")],
-            disableResultTextPathMappingTools: ["read_*"])
+            disableResultTextPathMappingTools: ["read_*"]
+        )
         let disabled = mapper.mapResultToContainer(
-            CallTool.Result(content: [.text("let p = \"/Users/me/foo\"")]), toolName: "read_file")
+            CallTool.Result(content: [.text("let p = \"/Users/me/foo\"")]), toolName: "read_file"
+        )
         #expect(disabled.content.first?.textValue == "let p = \"/Users/me/foo\"")
         let enabled = mapper.mapResultToContainer(
-            CallTool.Result(content: [.text("built /Users/me/foo")]), toolName: "build")
+            CallTool.Result(content: [.text("built /Users/me/foo")]), toolName: "build"
+        )
         #expect(enabled.content.first?.textValue == "built /workspaces/foo")
     }
 

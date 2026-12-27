@@ -24,7 +24,8 @@ struct AuditLogTests {
             #expect(eventRange.lowerBound < indexRange.lowerBound)
             #expect(indexRange.lowerBound < tsRange.lowerBound)
             let object = try #require(
-                JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: String])
+                JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: String]
+            )
             #expect(object["event"] == "entry")
             #expect(object["index"] == String(index))
             #expect(ISO8601DateFormatter().date(from: try #require(object["ts"])) != nil)

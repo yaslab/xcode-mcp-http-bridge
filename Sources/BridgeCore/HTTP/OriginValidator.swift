@@ -30,7 +30,8 @@ public struct BridgeOriginValidator: HTTPRequestValidator {
     public init(port: Int, extraAllowedHosts: [String] = []) {
         self.port = port
         self.extraAllowedHosts = Set(
-            extraAllowedHosts.map { $0.lowercased() }.filter { $0 != "0.0.0.0" && $0 != "::" })
+            extraAllowedHosts.map { $0.lowercased() }.filter { $0 != "0.0.0.0" && $0 != "::" }
+        )
     }
 
     public func validate(_ request: MCP.HTTPRequest, context: HTTPValidationContext)

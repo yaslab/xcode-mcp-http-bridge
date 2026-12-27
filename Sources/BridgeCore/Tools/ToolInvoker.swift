@@ -75,7 +75,8 @@ final class ToolInvoker: Sendable {
         do {
             let result = try await upstream.client.callTool(
                 name: toolName, arguments: mappedArguments,
-                meta: upstreamToken.map { Metadata(progressToken: $0) })
+                meta: upstreamToken.map { Metadata(progressToken: $0) }
+            )
             await finish()
             await audit.log(
                 event: "tool_result",

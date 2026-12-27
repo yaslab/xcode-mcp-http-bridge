@@ -163,7 +163,8 @@ struct FileAuditSinkTests {
         operations.createFile = { path in
             if counter.increment() == 1 {
                 return FileManager.default.createFile(
-                    atPath: path, contents: nil, attributes: [.posixPermissions: 0o600])
+                    atPath: path, contents: nil, attributes: [.posixPermissions: 0o600]
+                )
             }
             return false
         }

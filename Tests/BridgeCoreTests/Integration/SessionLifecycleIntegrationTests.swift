@@ -242,7 +242,9 @@ extension BridgeIntegrationTests {
                     MCP.HTTPRequest(
                         method: "GET",
                         headers: ["Accept": "text/event-stream", "Host": "127.0.0.1:18765", "Mcp-Session-Id": sessionID, "Last-Event-ID": "n1_1"],
-                        path: "/mcp"))
+                        path: "/mcp"
+                    )
+                )
                 #expect(stream.statusCode == 200)
                 await router.reapIdle()
                 let body = try await callEcho(router, sessionID: sessionID)

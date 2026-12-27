@@ -32,7 +32,8 @@ public actor AuditLog {
             } else {
                 // 黙って標準エラーへ切り替えると監査が欠けたことに気付けない。
                 FileHandle.standardError.write(
-                    Data("警告: 監査ログファイルを開けません: \(path)。標準エラーへ出力します。\n".utf8))
+                    Data("警告: 監査ログファイルを開けません: \(path)。標準エラーへ出力します。\n".utf8)
+                )
                 sink = StderrAuditSink()
             }
         } else {

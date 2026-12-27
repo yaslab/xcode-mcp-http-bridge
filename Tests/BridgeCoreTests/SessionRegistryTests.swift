@@ -220,7 +220,8 @@ struct SessionRegistryTests {
         func extract() -> [Registry.Entry] {
             registry.extractDeadSessions(
                 hasRunningToolCalls: { $0.hasRunningToolCalls },
-                isUpstreamRunning: { $0.isUpstreamRunning })
+                isUpstreamRunning: { $0.isUpstreamRunning }
+            )
         }
 
         // 上流が動いている間は回収しない。

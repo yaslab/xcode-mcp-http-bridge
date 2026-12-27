@@ -86,7 +86,9 @@ extension BridgeIntegrationTests {
                     MCP.HTTPRequest(
                         method: "POST",
                         headers: ["Content-Type": "text/plain", "Accept": "application/json, text/event-stream", "Host": "127.0.0.1:18765"],
-                        body: Data(Self.initializeBody.utf8), path: "/mcp"))
+                        body: Data(Self.initializeBody.utf8), path: "/mcp"
+                    )
+                )
                 #expect((400..<500).contains(response.statusCode), "\(response.statusCode)")
             }
         }
@@ -107,7 +109,8 @@ extension BridgeIntegrationTests {
             let router = try makeRouter(
                 maxSessions: 1,
                 upstreamEnvironment: ["MOCK_HANG_LIST_TOOLS_ONCE_FILE": marker, "MOCK_PID_FILE": pidFile],
-                initializationTimeout: .seconds(2))
+                initializationTimeout: .seconds(2)
+            )
             try await withStartedRouter(router) {
 
                 // initialize は成功するが tools/list が応答しない上流。
@@ -134,7 +137,8 @@ extension BridgeIntegrationTests {
         @Test func repeatedCursorFailsInitialize() async throws {
             let router = try makeRouter(
                 upstreamEnvironment: ["MOCK_REPEAT_CURSOR": "1"],
-                initializationTimeout: .seconds(10))
+                initializationTimeout: .seconds(10)
+            )
             await withStartedRouter(router) {
                 let started = Date()
                 let response = await post(router, body: Self.initializeBody)
