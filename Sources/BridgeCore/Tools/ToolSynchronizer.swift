@@ -31,7 +31,8 @@ struct ToolChanges: Equatable {
             removedNames: removedNames,
             upsertedTools: upsertedTools,
             allowedCount: allowed.count,
-            filteredOutCount: upstreamTools.count - allowed.count)
+            filteredOutCount: upstreamTools.count - allowed.count
+        )
     }
 }
 
@@ -432,8 +433,8 @@ actor ToolSynchronizer {
             if isShutdown || Task.isCancelled {
                 if await logResyncFailed(
                     reason: "shutdown", attempts: attempts, error: lastError,
-                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
-                {
+                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations
+                ) {
                     continue resyncLoop
                 }
                 break resyncLoop
@@ -441,8 +442,8 @@ actor ToolSynchronizer {
             guard let scheduled = resyncScheduledGeneration else {
                 if await logResyncFailed(
                     reason: "missing_schedule", attempts: attempts, error: lastError,
-                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
-                {
+                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations
+                ) {
                     continue resyncLoop
                 }
                 break resyncLoop
@@ -461,8 +462,8 @@ actor ToolSynchronizer {
                 // 予約後に外部の世代が始まっていたら、その世代に委ねる。
                 if await logResyncFailed(
                     reason: "delegated_to_external_sync", attempts: attempts, error: lastError,
-                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
-                {
+                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations
+                ) {
                     continue resyncLoop
                 }
                 break resyncLoop
@@ -470,8 +471,8 @@ actor ToolSynchronizer {
             if externalSyncRequestedDuringResync, attempts > 0 {
                 if await logResyncFailed(
                     reason: "delegated_to_external_sync", attempts: attempts, error: lastError,
-                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
-                {
+                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations
+                ) {
                     continue resyncLoop
                 }
                 break resyncLoop
@@ -479,8 +480,8 @@ actor ToolSynchronizer {
             guard attempts < Self.maxResyncAttempts else {
                 if await logResyncFailed(
                     reason: "max_attempts_exceeded", attempts: attempts, error: lastError,
-                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
-                {
+                    handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations
+                ) {
                     continue resyncLoop
                 }
                 break resyncLoop
@@ -526,8 +527,8 @@ actor ToolSynchronizer {
                 if isShutdown || Task.isCancelled {
                     if await logResyncFailed(
                         reason: "shutdown", attempts: attempts, error: lastError,
-                        handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
-                    {
+                        handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations
+                    ) {
                         continue resyncLoop
                     }
                     break resyncLoop
@@ -547,8 +548,8 @@ actor ToolSynchronizer {
                 {
                     if await logResyncFailed(
                         reason: "delegated_to_external_sync", attempts: attempts, error: lastError,
-                        handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
-                    {
+                        handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations
+                    ) {
                         continue resyncLoop
                     }
                     break resyncLoop
@@ -556,8 +557,8 @@ actor ToolSynchronizer {
                 if Self.isNonRetryableResyncError(error) {
                     if await logResyncFailed(
                         reason: "non_retryable_error", attempts: attempts, error: lastError,
-                        handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
-                    {
+                        handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations
+                    ) {
                         continue resyncLoop
                     }
                     break resyncLoop
@@ -565,8 +566,8 @@ actor ToolSynchronizer {
                 if attempts >= Self.maxResyncAttempts {
                     if await logResyncFailed(
                         reason: "max_attempts_exceeded", attempts: attempts, error: lastError,
-                        handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations)
-                    {
+                        handledScheduledGeneration: handledScheduledGeneration, ownGenerations: ownGenerations
+                    ) {
                         continue resyncLoop
                     }
                     break resyncLoop
@@ -592,7 +593,8 @@ actor ToolSynchronizer {
                 // セッション終了に伴う打ち切りは失敗として記録しない。
             } catch {
                 await self.audit.log(
-                    event: "tools_sync_failed", fields: ["error": String(describing: error)])
+                    event: "tools_sync_failed", fields: ["error": String(describing: error)]
+                )
             }
         }
     }

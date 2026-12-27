@@ -20,7 +20,8 @@ struct ToolChangesTests {
         let changes = ToolChanges.compute(
             current: ["A": tool("A"), "B": tool("B")],
             upstreamTools: [tool("A")],
-            filter: ToolFilter())
+            filter: ToolFilter()
+        )
         #expect(changes.removedNames == ["B"])
         #expect(changes.upsertedTools == [])
     }
@@ -43,7 +44,8 @@ struct ToolChangesTests {
         let changes = ToolChanges.compute(
             current: ["A": tool("A"), "B": tool("B")],
             upstreamTools: [tool("B"), tool("A")],
-            filter: ToolFilter())
+            filter: ToolFilter()
+        )
         #expect(changes.removedNames == [])
         #expect(changes.upsertedTools == [])
         #expect(changes.allowedCount == 2)
@@ -54,7 +56,8 @@ struct ToolChangesTests {
         let changes = ToolChanges.compute(
             current: ["A": tool("A"), "B": tool("B")],
             upstreamTools: [tool("A"), tool("B")],
-            filter: ToolFilter(deniedTools: ["B"]))
+            filter: ToolFilter(deniedTools: ["B"])
+        )
         #expect(changes.removedNames == ["B"])
         #expect(changes.upsertedTools == [])
         #expect(changes.allowedCount == 1)
@@ -66,7 +69,8 @@ struct ToolChangesTests {
         let changes = ToolChanges.compute(
             current: ["A": tool("A")],
             upstreamTools: [tool("A")],
-            filter: ToolFilter(allowedTools: []))
+            filter: ToolFilter(allowedTools: [])
+        )
         #expect(changes.removedNames == ["A"])
         #expect(changes.upsertedTools == [])
         #expect(changes.allowedCount == 0)

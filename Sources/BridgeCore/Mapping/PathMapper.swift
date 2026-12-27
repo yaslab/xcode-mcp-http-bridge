@@ -156,7 +156,8 @@ public struct PathMapper: Sendable {
             case .text(let text, let annotations, let meta):
                 return .text(
                     textEnabled ? mapTextToContainer(text) : text,
-                    annotations: annotations, meta: meta)
+                    annotations: annotations, meta: meta
+                )
             case .resource(var content, let annotations, let meta):
                 content.uri = mapToContainer(content.uri)
                 if textEnabled, case .text(let text) = content.body {
@@ -174,7 +175,8 @@ public struct PathMapper: Sendable {
                     type: type,
                     textEnabled
                         ? mapValue(value, transform: mapStructuredStringToContainer)
-                        : mapValueToContainer(value))
+                        : mapValueToContainer(value)
+                )
             default:
                 return block
             }
@@ -207,7 +209,8 @@ public struct PathMapper: Sendable {
         case .serverError(let code, let message, let data):
             return MCPError.serverError(
                 code: code, message: mapTextToContainer(message),
-                data: data.map { mapValue($0, transform: mapStructuredStringToContainer) })
+                data: data.map { mapValue($0, transform: mapStructuredStringToContainer) }
+            )
         case .resourceNotFound(let uri, let message):
             return MCPError.resourceNotFound(uri: mapToContainer(uri), message: map(message))
         case .headerMismatch(let message):

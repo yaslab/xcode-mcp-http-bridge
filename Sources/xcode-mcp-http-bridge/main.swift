@@ -86,7 +86,8 @@ func runBridge(config: BridgeConfig) async throws {
             return Response(status: status, headers: headers)
         case .data(let data):
             return Response(
-                status: status, headers: headers, body: .init(byteBuffer: ByteBuffer(data: data)))
+                status: status, headers: headers, body: .init(byteBuffer: ByteBuffer(data: data))
+            )
         case .stream(let events):
             let buffers = events.map { ByteBuffer(data: $0) }
             return Response(status: status, headers: headers, body: .init(asyncSequence: buffers))

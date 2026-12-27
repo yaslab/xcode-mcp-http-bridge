@@ -13,7 +13,8 @@ import MCP
 
 let server = Server(
     name: "mock-mcp-server", version: "0.1.0",
-    instructions: "Mock instructions for bridge tests.")
+    instructions: "Mock instructions for bridge tests."
+)
 
 await server.addTool(
     Tool(
@@ -129,7 +130,8 @@ if environment["MOCK_FAIL_LIST_TOOLS"] == "1"
         return ListTools.Result(tools: [
             Tool(
                 name: "echo_path", description: "Returns the given path",
-                inputSchema: ["type": "object", "properties": ["path": ["type": "string"]], "required": ["path"]])
+                inputSchema: ["type": "object", "properties": ["path": ["type": "string"]], "required": ["path"]]
+            )
         ])
     }
 }

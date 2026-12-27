@@ -13,7 +13,8 @@ enum SSEForwarder {
 
     static func forward(_ events: AsyncThrowingStream<Data, Swift.Error>, limit: Int, onFinish: @escaping @Sendable () async -> Void) -> AsyncThrowingStream<Data, Swift.Error> {
         let (forwarded, continuation) = AsyncThrowingStream<Data, Swift.Error>.makeStream(
-            bufferingPolicy: .bufferingOldest(limit))
+            bufferingPolicy: .bufferingOldest(limit)
+        )
         let forwarding = Task {
             do {
                 for try await chunk in events {

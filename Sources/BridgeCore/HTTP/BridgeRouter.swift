@@ -44,7 +44,8 @@ public actor BridgeRouter {
         let clock = self.clock
         self.now = now ?? { clock.now }
         self.originValidator = BridgeOriginValidator(
-            port: config.port, extraAllowedHosts: [config.listenHost])
+            port: config.port, extraAllowedHosts: [config.listenHost]
+        )
     }
 
     /// テスト用: 現在のセッション数。
@@ -173,7 +174,8 @@ public actor BridgeRouter {
             let kind: SessionRegistry<BridgeSession>.RequestKind =
                 isNotificationStream
                 ? .notificationStream(
-                    extendIdle: request.headers.keys.contains(where: { $0.lowercased() == "last-event-id" }))
+                    extendIdle: request.headers.keys.contains(where: { $0.lowercased() == "last-event-id" })
+                )
                 : .active
             guard let session = registry.beginRequest(id: sessionID, kind: kind, now: now()) else {
                 return .error(statusCode: 404, .invalidRequest("Session not found"))
@@ -190,12 +192,14 @@ public actor BridgeRouter {
                 return response
             }
             return tracked(
-                response, sessionID: sessionID, isNotificationStream: isNotificationStream)
+                response, sessionID: sessionID, isNotificationStream: isNotificationStream
+            )
         }
 
         guard request.method == "POST", Self.isInitialize(request.body) else {
             return .error(
-                statusCode: 400, .invalidRequest("Missing Mcp-Session-Id; send initialize first"))
+                statusCode: 400, .invalidRequest("Missing Mcp-Session-Id; send initialize first")
+            )
         }
         guard !registry.isShuttingDown else {
             return .error(statusCode: 503, .internalError("Bridge is shutting down"))
@@ -218,7 +222,8 @@ public actor BridgeRouter {
         case .limitReached:
             return .error(
                 statusCode: 503,
-                .internalError("Session limit reached (maxSessions: \(config.maxSessions))"))
+                .internalError("Session limit reached (maxSessions: \(config.maxSessions))")
+            )
         case .reserved:
             break
         }
@@ -268,7 +273,8 @@ public actor BridgeRouter {
         session.setSessionID(id)
         await audit.log(
             event: "session_started",
-            fields: ["session": id, "activeSessions": String(registry.count)])
+            fields: ["session": id, "activeSessions": String(registry.count)]
+        )
         if registry.isShuttingDown {
             // 監査ログの await 中に shutdown が始まった場合。削除と
             // 終了タスク登録は await のない区間で行う。drain が先に
@@ -330,9 +336,11 @@ public actor BridgeRouter {
         // から並列に完了を待つ。
         let closing = registry.extractDeadSessions(
             hasRunningToolCalls: { $0.hasRunningToolCalls },
-            isUpstreamRunning: { $0.isUpstreamRunning })
+            isUpstreamRunning: { $0.isUpstreamRunning }
+        )
         let tasks = registerClosingSessions(
-            closing.map { (id: $0.id, session: $0.session, auditEvent: "session_upstream_dead") })
+            closing.map { (id: $0.id, session: $0.session, auditEvent: "session_upstream_dead") }
+        )
         await awaitClosing(tasks)
     }
 
@@ -342,9 +350,11 @@ public actor BridgeRouter {
         // await なしで行い、全件登録してから並列に完了を待つ。
         let closing = registry.extractIdleSessions(
             now: now(), idleTimeout: .seconds(config.idleTimeoutSeconds),
-            hasRunningToolCalls: { $0.hasRunningToolCalls })
+            hasRunningToolCalls: { $0.hasRunningToolCalls }
+        )
         let tasks = registerClosingSessions(
-            closing.map { (id: $0.id, session: $0.session, auditEvent: "session_idle_timeout") })
+            closing.map { (id: $0.id, session: $0.session, auditEvent: "session_idle_timeout") }
+        )
         await awaitClosing(tasks)
     }
 }

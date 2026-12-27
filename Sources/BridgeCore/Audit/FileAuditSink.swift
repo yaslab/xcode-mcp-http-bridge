@@ -160,7 +160,8 @@ struct FileAuditSink: AuditSink {
     /// 末尾へ移れない場合は、書かずに閉じてエラーを投げる。
     private mutating func openCurrentFile() throws {
         try FileManager.default.createDirectory(
-            at: URL(fileURLWithPath: path).deletingLastPathComponent(), withIntermediateDirectories: true)
+            at: URL(fileURLWithPath: path).deletingLastPathComponent(), withIntermediateDirectories: true
+        )
         // 以降で投げた場合、ハンドルは解放時に閉じられる。
         let handle = try operations.openFile(path)
         try operations.secureFile(handle)

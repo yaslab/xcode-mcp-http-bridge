@@ -189,7 +189,8 @@ struct ToolSynchronizerTests {
             fetchTools: { timeout in try await fetch.fetch(timeout: timeout) },
             addTool: { tool in await registry.add(tool) },
             audit: audit,
-            toolSyncTimeout: .seconds(60))
+            toolSyncTimeout: .seconds(60)
+        )
     }
 
     private func waitUntil(_ description: String, _ condition: () async -> Bool) async throws {

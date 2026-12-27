@@ -48,7 +48,8 @@ struct OriginValidatorTests {
     @Test func extraAllowedHost() {
         let validator = BridgeOriginValidator(port: 8765, extraAllowedHosts: ["my-mac.local"])
         let request = MCP.HTTPRequest(
-            method: "POST", headers: ["Host": "my-mac.local:8765"], path: "/mcp")
+            method: "POST", headers: ["Host": "my-mac.local:8765"], path: "/mcp"
+        )
         #expect(validator.validate(request, context: context) == nil)
     }
 }
@@ -62,9 +63,11 @@ extension OriginValidatorTests {
                 "Origin": "http://127.0.0.1.evil.example:8765",
                 "Host": "127.0.0.1:8765",
             ],
-            path: "/mcp")
+            path: "/mcp"
+        )
         let response = validator.validate(
-            request, context: HTTPValidationContext(method: "POST"))
+            request, context: HTTPValidationContext(method: "POST")
+        )
         #expect(response?.statusCode == 403)
     }
 }

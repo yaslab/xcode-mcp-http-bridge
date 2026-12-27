@@ -28,7 +28,8 @@ extension BridgeIntegrationTests {
             defer { removeTemporaryFile(pidFile) }
             let router = try makeRouter(
                 upstreamEnvironment: ["MOCK_DELAY_LIST_TOOLS_SECONDS": "30", "MOCK_PID_FILE": pidFile],
-                initializationTimeout: .seconds(60))
+                initializationTimeout: .seconds(60)
+            )
             await router.start()
 
             // initialize 処理中（tools/list 待ち）に shutdown する。
@@ -77,7 +78,8 @@ extension BridgeIntegrationTests {
                 idleTimeoutSeconds: idleTimeoutSeconds,
                 upstreamEnvironment: ["MOCK_PID_FILE": pidFile],
                 upstreamCommand: ["/bin/sh", "-c", wrapper, mock],
-                reaperInterval: reaperInterval)
+                reaperInterval: reaperInterval
+            )
         }
 
         private func upstreamPID(_ pidFile: String) throws -> Int32 {
@@ -101,7 +103,9 @@ extension BridgeIntegrationTests {
                     MCP.HTTPRequest(
                         method: "DELETE",
                         headers: ["Host": "127.0.0.1:18765", "Mcp-Session-Id": sessionID],
-                        path: "/mcp"))
+                        path: "/mcp"
+                    )
+                )
                 deleteFinished.set()
                 return response
             }
@@ -134,7 +138,8 @@ extension BridgeIntegrationTests {
             defer { removeTemporaryFile(pidFile) }
             let router = try makeTermIgnoringRouter(
                 pidFile: pidFile, idleTimeoutSeconds: 1,
-                reaperInterval: .milliseconds(100))
+                reaperInterval: .milliseconds(100)
+            )
             await router.start()
             _ = try await openSession(router)
             let pid = try upstreamPID(pidFile)

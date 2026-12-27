@@ -152,7 +152,8 @@ extension BridgeIntegrationTests {
                 let pid = try #require(Int32(pidText.trimmingCharacters(in: .whitespaces)))
                 let bytes = UpstreamConnection.maximumMessageLength + 1
                 let response = await post(
-                    router, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"large_output","arguments":{"bytes":\#(bytes)}}}"#, sessionID: sessionID)
+                    router, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"large_output","arguments":{"bytes":\#(bytes)}}}"#, sessionID: sessionID
+                )
                 let messages = try await Self.collectMessages(response).joined(separator: "\n")
                 #expect(messages.contains("\"error\""), "\(messages.prefix(500))")
                 // プロセス終了の検知ではなく、接続切れの検知で解放されることを確かめる。
@@ -273,7 +274,9 @@ extension BridgeIntegrationTests {
                     MCP.HTTPRequest(
                         method: "GET",
                         headers: ["Accept": "text/event-stream", "Host": "127.0.0.1:18765", "Mcp-Session-Id": sessionID, "Last-Event-ID": "n1_1"],
-                        path: "/mcp"))
+                        path: "/mcp"
+                    )
+                )
                 #expect(stream.statusCode == 200)
                 await router.reapIdle()
                 let body = try await callEcho(router, sessionID: sessionID)

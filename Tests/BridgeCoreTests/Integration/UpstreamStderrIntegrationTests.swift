@@ -39,7 +39,8 @@ extension BridgeIntegrationTests {
             try await withStartedRouter(router) {
                 let sessionID = try await openSession(router)
                 let response = await router.handle(
-                    MCP.HTTPRequest(method: "DELETE", headers: ["Host": "127.0.0.1:18765", "Mcp-Session-Id": sessionID], path: "/mcp"))
+                    MCP.HTTPRequest(method: "DELETE", headers: ["Host": "127.0.0.1:18765", "Mcp-Session-Id": sessionID], path: "/mcp")
+                )
                 #expect(response.statusCode == 200)
                 // DELETE は close の完了まで待つので、この時点でキューに入っている。
                 #expect(await audit.flush(timeout: .seconds(10)))
@@ -64,7 +65,8 @@ extension BridgeIntegrationTests {
 
                 let started = ContinuousClock.now
                 let response = await router.handle(
-                    MCP.HTTPRequest(method: "DELETE", headers: ["Host": "127.0.0.1:18765", "Mcp-Session-Id": sessionID], path: "/mcp"))
+                    MCP.HTTPRequest(method: "DELETE", headers: ["Host": "127.0.0.1:18765", "Mcp-Session-Id": sessionID], path: "/mcp")
+                )
                 #expect(response.statusCode == 200)
                 #expect(started.duration(to: .now) < .seconds(10))
                 #expect(sink.lines.isEmpty)

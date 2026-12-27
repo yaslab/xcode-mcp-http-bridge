@@ -26,7 +26,8 @@ struct UpstreamPipesTests {
                     created += [base, base + 1]
                     return (FileDescriptor(rawValue: base), FileDescriptor(rawValue: base + 1))
                 },
-                close: { closed.append($0.rawValue) })
+                close: { closed.append($0.rawValue) }
+            )
         }
         #expect(created.count == (failingCall - 1) * 2)
         #expect(closed == created)
@@ -40,7 +41,8 @@ struct UpstreamPipesTests {
                 defer { next += 2 }
                 return (FileDescriptor(rawValue: next), FileDescriptor(rawValue: next + 1))
             },
-            close: { closed.append($0.rawValue) })
+            close: { closed.append($0.rawValue) }
+        )
         #expect(closed.isEmpty)
         #expect(pipes.toUpstream.readEnd.rawValue == 1000)
         #expect(pipes.fromUpstream.readEnd.rawValue == 1002)

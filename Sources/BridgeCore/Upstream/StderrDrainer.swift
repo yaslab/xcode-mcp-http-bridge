@@ -130,7 +130,8 @@ final class StderrLogForwarder: Sendable {
                 if lineCount > 0 || byteCount > 0 {
                     await audit.log(
                         event: "upstream_stderr_dropped",
-                        fields: ["lines": String(lineCount), "bytes": String(byteCount)])
+                        fields: ["lines": String(lineCount), "bytes": String(byteCount)]
+                    )
                 }
             }
             for await line in lines {
