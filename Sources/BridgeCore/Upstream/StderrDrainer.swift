@@ -134,7 +134,7 @@ final class StderrLogForwarder: Sendable {
                 }
             }
             for await line in lines {
-                await audit.log(event: "upstream_stderr", fields: ["line": line])
+                await audit.log(event: "upstream_stderr", fields: ["line": line], lowPriority: true)
                 await reportDropped()
             }
             await reportDropped()

@@ -435,8 +435,44 @@ struct ToolSynchronizerTests {
         await #expect(throws: ToolSyncError.self) {
             try await synchronizer.sync()
         }
-        try await Task.sleep(for: .milliseconds(200))
+        // 予約は失敗が呼び出し側へ返る前に行われるため、時間を待たずに確認できる。
+        #expect(await synchronizer.isResyncScheduled == false)
         #expect(fetch.callCount == 1)
+    }
+
+    /// 取得中に合流した同期が同じ世代の再実行で成功したら、余分に取得しない。
+    /// 再実行が再同期の待ち時間より早く終わる場合と、長引く場合の両方を見る。
+    @Test(arguments: [false, true])
+    func successfulRerunCancelsScheduledResync(rerunOutlastsDelay: Bool) async throws {
+        let fetch = FakeFetch()
+        let registry = FakeToolRegistry()
+        let capture = AuditCapture()
+        let synchronizer = makeSynchronizer(fetch: fetch, registry: registry, auditCapture: capture)
+        let (firstGate, rerunGate) = (Gate(), Gate())
+        fetch.enqueueError(TransientFetchError(), gate: firstGate)
+        fetch.enqueue([tool("new_tool")], gate: rerunGate)
+        fetch.enqueue([tool("should_not_fetch")])
+
+        let first = Task { try await synchronizer.sync() }
+        try await waitUntil("最初の取得が始まる") { fetch.callCount == 1 }
+        let joined = Task { try await synchronizer.sync() }
+        try await waitUntil("2つ目の同期が合流する") { await synchronizer.pendingSyncCount == 2 }
+        if !rerunOutlastsDelay { rerunGate.release() }
+        firstGate.release()
+        try await waitUntil("再実行の取得が始まる") { fetch.callCount == 2 }
+        if rerunOutlastsDelay {
+            // 再同期の待ち時間（20ミリ秒）を過ぎても、再実行の終了を待っている。
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(await synchronizer.isResyncScheduled)
+            rerunGate.release()
+        }
+        try await first.value
+        try await joined.value
+
+        try await waitUntil("予約が片付く") { await !synchronizer.isResyncScheduled }
+        #expect(fetch.callCount == 2)
+        #expect(registry.tools.keys.sorted() == ["new_tool"])
+        #expect(!capture.lines.contains { $0.contains("tools_resync_failed") })
     }
 
     @Test func resyncThreeTransientFailuresRecordAuditLog() async throws {

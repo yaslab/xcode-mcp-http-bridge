@@ -39,7 +39,9 @@ public struct PathMapping: Codable, Sendable, Equatable {
 /// `disableResultTextPathMappingTools` に一致するツールでは結果テキストの
 /// 変換を無効にできる（structuredContent はプレフィックス一致のみ残る）。
 ///
-/// 制限: 空白を含むディレクトリ名は曖昧なため、`/Users/me/foo bar/x` の
+/// 制限: 括弧などの記号を含む隣のディレクトリ（`/Users/me/app(old)`）は、
+/// structuredContent の値全体がそのパスなら変換しないが、文章中では区切りと
+/// 区別できず途中まで変換するため、両者の結果が異なる。空白を含むディレクトリ名は曖昧なため、`/Users/me/foo bar/x` の
 /// ようなパスは `/Users/me/foo` のマッピングで途中まで変換される。
 public struct PathMapper: Sendable {
     /// 変換ルール1件。境界プレフィックスまで初期化時に構築しておく。
@@ -103,8 +105,10 @@ public struct PathMapper: Sendable {
         let rest = String(string.dropFirst("file://".count))
         // file:///path のみ変換する。host がある場合は変換しない。
         guard rest.hasPrefix("/") else { return string }
+        // `#L10` などのフラグメントやクエリはパスに含めない。
         // パーセントエンコーディングは解釈せず、そのままプレフィックス照合する。
-        return "file://" + rewrite(rest, rules: rules)
+        let path = rest.prefix { $0 != "#" && $0 != "?" }
+        return "file://" + rewrite(String(path), rules: rules) + rest.dropFirst(path.count)
     }
 
     private func rewrite(_ string: String, rules: [Rule]) -> String {
@@ -222,10 +226,10 @@ public struct PathMapper: Sendable {
 
     /// 文字列全体が1つの絶対パス（または file URI）とみなせるか。
     /// 空白や区切り文字を含むものは、`path:10: error` やパスの列挙と
-    /// 区別できないため対象にしない。
+    /// 区別できないため対象にしない。末尾の `.` は文末と区別できない。
     private static func isSinglePath(_ string: String) -> Bool {
         let path = string.hasPrefix("file:///") ? string.dropFirst("file://".count) : string[...]
-        guard path.hasPrefix("/") else { return false }
+        guard path.hasPrefix("/"), !path.hasSuffix(".") else { return false }
         return !path.contains { $0.isWhitespace || ":,;\"'`".contains($0) }
     }
 

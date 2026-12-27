@@ -200,7 +200,8 @@ public final class UpstreamConnection: Sendable {
         // 同上。終了処理中の close 失敗は結果に影響しない。
         try? fromUpstreamRead.close()
         // stderrRead は読み取りスレッドが所有し、終了時に閉じる。
-        // 終了直前の出力が監査ログに残るまで待つ（読み取り側に上限時間がある）。
+        // 終了直前の出力が監査ログのキューに入るまで待つ。読み取りには上限
+        // 時間があり、記録は書き込みを待たないため、出力先が詰まっても止まらない。
         let stderrTask = state.withLock { $0.stderrTask }
         await stderrTask?.value
     }

@@ -120,10 +120,18 @@ func runBridge(config: BridgeConfig) async throws {
     do {
         try await group.run()
     } catch {
-        await bridgeRouter.shutdown()
+        await shutdownAndFlush(bridgeRouter, audit: audit)
         throw error
     }
-    await bridgeRouter.shutdown()
+    await shutdownAndFlush(bridgeRouter, audit: audit)
+}
+
+/// セッションを閉じ、溜まった監査ログを書き終えてから戻る。
+func shutdownAndFlush(_ router: BridgeRouter, audit: AuditLog) async {
+    await router.shutdown()
+    // 時間内に書き終えられないのは出力先が詰まっている場合で、通知先の
+    // 標準エラーも詰まっている可能性がある。終了を優先し、結果は使わない。
+    _ = await audit.flush(timeout: .seconds(2))
 }
 
 /// graceful shutdown の開始時にセッションを閉じるためのラッパー。

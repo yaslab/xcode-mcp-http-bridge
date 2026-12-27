@@ -96,7 +96,8 @@ private final class GenerationBox: Sendable {
 /// 再同期の再試行方針: タイムアウトと一時的な上流エラーは最大3試行
 /// まで再試行する。cursorの繰り返しとページ数超過は再試行しても
 /// 直らないため記録して終了する。一時的な上流エラーの後は、すぐ
-/// 同じ失敗を繰り返さないよう短く待ってから試行する。shutdown時は再試行しない。再同期中に
+/// 同じ失敗を繰り返さないよう短く待ってから試行する。予約した世代の
+/// 再実行が成功した場合は何もしない。shutdown時は再試行しない。再同期中に
 /// 外部から同期が要求された場合は、その外部同期へ委ねて終了する。
 /// 成功以外の終了はすべて `tools_resync_failed` に理由・試行回数・
 /// エラーを記録する。
@@ -126,6 +127,8 @@ actor ToolSynchronizer {
     /// 実行を開始した最新の同期世代。deadline超過で置き換わった
     /// 旧世代の処理が後から登録を書き換えないよう照合する。
     private var latestSyncGeneration = 0
+    /// 適用まで成功した最新の同期世代。
+    private var latestAppliedGeneration = 0
     private var isShutdown = false
     /// 適用フェーズに入っている処理の数（ロック待ちを含む）。
     /// shutdown は取得の完了を待たないが、適用の中断完了は待つ。
@@ -144,6 +147,10 @@ actor ToolSynchronizer {
 
     /// テスト用: 現在の登録状態。
     var registeredToolsSnapshot: [String: Tool] { registeredTools }
+    /// テスト用: 再同期が予約中か実行中か。
+    var isResyncScheduled: Bool { resyncTask != nil }
+    /// テスト用: 実行中の同期の完了を待っている呼び出しの数。
+    var pendingSyncCount: Int { get async { await coordinator.pendingWaiterCount } }
 
     init(server: Server, upstream: UpstreamConnection, invoker: ToolInvoker, toolFilter: ToolFilter, audit: AuditLog, toolSyncTimeout: Duration) {
         self.fetchTools = { timeout in
@@ -299,6 +306,7 @@ actor ToolSynchronizer {
                     registeredTools[tool.name] = tool
                 }
                 try checkValidity(generation: generation, deadline: deadline)
+                latestAppliedGeneration = max(latestAppliedGeneration, generation)
             } catch {
                 releaseApplyLock()
                 throw error
@@ -411,6 +419,8 @@ actor ToolSynchronizer {
     private func runResync(delayFirstAttempt: Bool) async {
         var attempts = 0
         var needsDelay = delayFirstAttempt
+        /// 終了を確認済みの予約世代。
+        var endedGeneration: Int?
         var lastError: (any Error)?
         /// 自分自身の試行で開始した世代。通常エラーで失敗しても
         /// 自分の世代を「外部の新しい世代」と誤認して打ち切らない。
@@ -442,6 +452,10 @@ actor ToolSynchronizer {
                 handledScheduledGeneration = scheduled
                 attempts = 0
                 externalSyncRequestedDuringResync = false
+            }
+            if latestAppliedGeneration == scheduled {
+                // 予約後に同じ世代の再実行が成功し、既に収束している。
+                break resyncLoop
             }
             if latestSyncGeneration > scheduled, !ownGenerations.contains(latestSyncGeneration) {
                 // 予約後に外部の世代が始まっていたら、その世代に委ねる。
@@ -479,6 +493,13 @@ actor ToolSynchronizer {
                     // キャンセルで起こされた場合。先頭の判定で終了する。
                 }
                 // 待つ間に shutdown や外部同期が起きうるため、先頭から判定し直す。
+                continue resyncLoop
+            }
+            if endedGeneration != scheduled {
+                // 予約した世代は、合流した同期要求のために再実行中のことが
+                // ある。成功すれば再同期は不要なので、終了を待って判定し直す。
+                endedGeneration = scheduled
+                await coordinator.waitForGenerationEnd(scheduled)
                 continue resyncLoop
             }
             attempts += 1

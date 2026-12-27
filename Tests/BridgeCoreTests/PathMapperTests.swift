@@ -260,8 +260,31 @@ struct PathMapperReviewTests {
         #expect(structured("/Users/me/app:10") == .string("/workspaces/app:10"))
         #expect(structured("/Users/me/app/A.swift:1: see /Users/me/app/B.swift") == .string("/workspaces/app/A.swift:1: see /workspaces/app/B.swift"))
         #expect(structured("/Users/me/app/A,/Users/me/app/B") == .string("/workspaces/app/A,/workspaces/app/B"))
+        // 記号を含む隣のディレクトリは、文章中では区切りと区別できない（READMEの制限）。
+        #expect(text(mapper, "/Users/me/app(old)/A.swift") == "/workspaces/app(old)/A.swift")
         // 左側の @ や + は区切りのまま（レスポンスファイル等）。
         #expect(text(mapper, "swiftc @/Users/me/app/args.resp") == "swiftc @/workspaces/app/args.resp")
+    }
+
+    @Test(arguments: [
+        ("file:///Users/me/app#L10", "file:///workspaces/app#L10"),
+        ("file:///Users/me/app?line=1#L10", "file:///workspaces/app?line=1#L10"),
+        ("file:///Users/me/app/A.swift#L10", "file:///workspaces/app/A.swift#L10"),
+        ("file:///Users/me/app+old#L10", "file:///Users/me/app+old#L10"),
+        ("/Users/me/app.", "/workspaces/app."),
+        ("/Users/me/app/A.swift.", "/workspaces/app/A.swift."),
+    ])
+    func textAndStructuredAgree(input: String, expected: String) {
+        let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/app", to: "/Users/me/app")])
+        let result = mapper.mapResultToContainer(
+            CallTool.Result(content: [.text(input)], structuredContent: .object(["value": .string(input)])))
+        #expect(result.content.first?.textValue == expected)
+        #expect(result.structuredContent == .object(["value": .string(expected)]))
+    }
+
+    @Test func fileURIWithFragmentRoundTrips() {
+        let mapper = PathMapper(mappings: [PathMapping(from: "/workspaces/app", to: "/Users/me/app")])
+        #expect(mapper.mapToHost("file:///workspaces/app#L10") == "file:///Users/me/app#L10")
     }
 
     @Test func fileURIArgumentsAndResourceLink() {

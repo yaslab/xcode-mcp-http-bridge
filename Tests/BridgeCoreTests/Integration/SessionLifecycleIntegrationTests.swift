@@ -142,14 +142,23 @@ extension BridgeIntegrationTests {
         @Test func upstreamDisconnectWithLiveProcessFreesSession() async throws {
             // 上限を超えるメッセージでSDKが接続を閉じても、上流プロセスは
             // 生きている。使えないセッションを残さず解放し、404で再初期化を促す。
-            let router = try makeRouter(maxSessions: 1)
+            let pidFile = NSTemporaryDirectory() + "bridge-pid-\(UUID().uuidString)"
+            defer { removeTemporaryFile(pidFile) }
+            // 自動回収は動かさず、回収前の状態を確認できるようにする。
+            let router = try makeRouter(maxSessions: 1, upstreamEnvironment: ["MOCK_PID_FILE": pidFile], reaperInterval: .seconds(3600))
             try await withStartedRouter(router) {
                 let sessionID = try await openSession(router)
+                let pidText = try String(contentsOfFile: pidFile, encoding: .utf8)
+                let pid = try #require(Int32(pidText.trimmingCharacters(in: .whitespaces)))
                 let bytes = UpstreamConnection.maximumMessageLength + 1
                 let response = await post(
                     router, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"large_output","arguments":{"bytes":\#(bytes)}}}"#, sessionID: sessionID)
                 let messages = try await Self.collectMessages(response).joined(separator: "\n")
                 #expect(messages.contains("\"error\""), "\(messages.prefix(500))")
+                // プロセス終了の検知ではなく、接続切れの検知で解放されることを確かめる。
+                try await Task.sleep(for: .milliseconds(300))
+                #expect(kill(pid, 0) == 0)
+                #expect(await router.activeSessionCount == 1)
 
                 try await waitUntil(timeoutSeconds: 10) {
                     await router.dropDeadSessionsIfNeeded()

@@ -1,7 +1,20 @@
 import Foundation
+import Synchronization
 import Testing
 
 @testable import BridgeCore
+
+#if canImport(System)
+    import System
+#else
+    import SystemPackage
+#endif
+
+#if canImport(Glibc)
+    import Glibc
+#elseif canImport(Darwin)
+    import Darwin
+#endif
 
 struct StderrBufferTests {
     @Test func shortLinesAndFlush() {
@@ -72,5 +85,52 @@ struct StderrLogForwarderTests {
         }
         #expect(contents.contains("upstream_stderr_dropped"), "\(contents)")
         #expect(contents.contains("\"bytes\":\"1234\""), "\(contents)")
+    }
+}
+
+/// 子プロセスの終了後も、孫プロセスなどがstderrを開いたままの場合。
+struct StderrDrainerTests {
+    private struct DiscardSink: AuditSink {
+        func write(_ data: Data) {}
+    }
+
+    @Test func finishesWithoutEOFWhenWriterStaysOpen() async throws {
+        let pipe = try FileDescriptor.pipe()
+        try pipe.writeEnd.writeAll("last line\n".utf8)
+        let sink = BlockingSink()
+        sink.release()
+        let audit = AuditLog(sink: sink)
+        let started = ContinuousClock.now
+        await StderrDrainer.start(fd: pipe.readEnd, audit: audit) { true }.value
+        // 読むものがなくなれば、上限時間を待たずに終わる。
+        #expect(started.duration(to: .now) < .seconds(5))
+        #expect(await audit.flush(timeout: .seconds(10)))
+        #expect(sink.lines.contains { $0.contains("last line") })
+        try pipe.writeEnd.close()
+    }
+
+    @Test func finishesWithinLimitWhileWriterKeepsWriting() async throws {
+        let pipe = try FileDescriptor.pipe()
+        // 読み取り側の複製を持ち続け、書き込み側がSIGPIPEを受けないようにする。
+        let keptReadEnd = try pipe.readEnd.duplicate()
+        let writeFD = pipe.writeEnd.rawValue
+        try #require(fcntl(writeFD, F_SETFL, O_NONBLOCK) == 0)
+        let stopped = Atomic(false)
+        let started = ContinuousClock.now
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                let chunk = [UInt8](repeating: UInt8(ascii: "x"), count: 4096)
+                while !stopped.load(ordering: .relaxed) {
+                    // パイプが一杯のときの失敗は、次の周回で書き直すので問題ない。
+                    if write(writeFD, chunk, chunk.count) < 0 { await Task.yield() }
+                }
+            }
+            await StderrDrainer.start(fd: pipe.readEnd, audit: AuditLog(sink: DiscardSink())) { true }.value
+            stopped.store(true, ordering: .relaxed)
+        }
+        // 途切れずに書かれている間も、上限時間（1秒）で打ち切る。
+        #expect(started.duration(to: .now) < .seconds(10))
+        try pipe.writeEnd.close()
+        try keptReadEnd.close()
     }
 }
