@@ -98,7 +98,8 @@ private final class GenerationBox: Sendable {
 /// まで再試行する。cursorの繰り返しとページ数超過は再試行しても
 /// 直らないため記録して終了する。一時的な上流エラーの後は、すぐ
 /// 同じ失敗を繰り返さないよう短く待ってから試行する。予約した世代の
-/// 再実行が成功した場合は何もしない。shutdown時は再試行しない。再同期中に
+/// 再実行が成功するか、再試行しても直らないエラーで終わった場合は
+/// 何もしない。shutdown時は再試行しない。再同期中に
 /// 外部から同期が要求された場合は、その外部同期へ委ねて終了する。
 /// 成功以外の終了はすべて `tools_resync_failed` に理由・試行回数・
 /// エラーを記録する。
@@ -128,9 +129,10 @@ actor ToolSynchronizer {
     /// 実行を開始した最新の同期世代。deadline超過で置き換わった
     /// 旧世代の処理が後から登録を書き換えないよう照合する。
     private var latestSyncGeneration = 0
-    /// 最後の試行が適用まで成功した同期世代。同じ世代でも、成功の後の
-    /// 再実行が失敗したら nil に戻す（古い成功で再同期を省かないため）。
-    private var convergedGeneration: Int?
+    /// 最後の試行の結果、再同期が不要になった同期世代。適用まで成功したか、
+    /// 再試行しても直らないエラーで終わった場合に記録する。その後の再実行が
+    /// 一時的なエラーになったら nil に戻す（古い結果で再同期を省かないため）。
+    private var settledGeneration: Int?
     private var isShutdown = false
     /// 適用フェーズに入っている処理の数（ロック待ちを含む）。
     /// shutdown は取得の完了を待たないが、適用の中断完了は待つ。
@@ -308,7 +310,7 @@ actor ToolSynchronizer {
                     registeredTools[tool.name] = tool
                 }
                 try checkValidity(generation: generation, deadline: deadline)
-                convergedGeneration = generation
+                settledGeneration = generation
             } catch {
                 releaseApplyLock()
                 throw error
@@ -367,9 +369,13 @@ actor ToolSynchronizer {
     /// shutdown時は予約しない。
     private func scheduleResyncIfNeeded(generation: Int, error: any Error) {
         guard !isShutdown, generation >= latestSyncGeneration else { return }
-        guard !Self.isNonRetryableResyncError(error) else { return }
-        if convergedGeneration == generation {
-            convergedGeneration = nil
+        guard !Self.isNonRetryableResyncError(error) else {
+            // 同じ世代の先行する一時的なエラーで作られた予約も無効にする。
+            settledGeneration = generation
+            return
+        }
+        if settledGeneration == generation {
+            settledGeneration = nil
         }
         resyncScheduledGeneration = max(resyncScheduledGeneration ?? generation, generation)
         guard resyncTask == nil else { return }
@@ -458,8 +464,9 @@ actor ToolSynchronizer {
                 attempts = 0
                 externalSyncRequestedDuringResync = false
             }
-            if convergedGeneration == scheduled {
-                // 予約後に同じ世代の再実行が成功し、既に収束している。
+            if settledGeneration == scheduled {
+                // 予約後に同じ世代の再実行が成功したか、再試行しても
+                // 直らないエラーで終わった（エラーは同期の要求元へ伝わる）。
                 break resyncLoop
             }
             if latestSyncGeneration > scheduled, !ownGenerations.contains(latestSyncGeneration) {

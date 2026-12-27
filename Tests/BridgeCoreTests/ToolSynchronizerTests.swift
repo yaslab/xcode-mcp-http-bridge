@@ -496,6 +496,30 @@ struct ToolSynchronizerTests {
         #expect(!capture.lines.contains { $0.contains("tools_resync_failed") })
     }
 
+    @Test func nonRetryableRerunCancelsScheduledResync() async throws {
+        // 最初の取得の一時的なエラーで再同期が予約されていても、同じ世代の
+        // 再実行が再試行しても直らないエラーで終わったら、それ以上取得しない。
+        let fetch = FakeFetch()
+        let registry = FakeToolRegistry()
+        let synchronizer = makeSynchronizer(fetch: fetch, registry: registry)
+        let firstGate = Gate()
+        fetch.enqueueError(TransientFetchError(), gate: firstGate)
+        fetch.enqueueError(ToolSyncError.repeatedCursor("same"))
+        fetch.enqueue([tool("should_not_fetch")])
+
+        let first = Task { try await synchronizer.sync() }
+        try await waitUntil("最初の取得が始まる") { fetch.callCount == 1 }
+        let joined = Task { try await synchronizer.sync() }
+        try await waitUntil("2つ目の同期が合流する") { await synchronizer.pendingSyncCount == 2 }
+        firstGate.release()
+        await #expect(throws: ToolSyncError.self) { try await first.value }
+        await #expect(throws: ToolSyncError.self) { try await joined.value }
+
+        try await waitUntil("予約が片付く") { await !synchronizer.isResyncScheduled }
+        #expect(fetch.callCount == 2)
+        #expect(registry.tools.isEmpty)
+    }
+
     @Test func failedRerunAfterSuccessKeepsScheduledResync() async throws {
         // 上の逆順。同じ世代の最初の取得が成功していても、その後の再実行が
         // 失敗したら、再同期して最新の一覧へ収束する。
