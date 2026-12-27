@@ -162,6 +162,16 @@ public struct BridgeConfig: Codable, Sendable {
             guard !pattern.trimmingCharacters(in: .whitespaces).isEmpty else {
                 throw ConfigError.emptyToolPattern
             }
+            // 末尾の * の直前の空白（"Xcode *"）も、前方一致の文字列の一部になり誤記に気付けない。
+            let name = pattern.hasSuffix("*") ? String(pattern.dropLast()) : pattern
+            // 解釈できないパターンは何にも一致しない。特に deniedTools では
+            // 拒否したつもりのツールが許可されるため、起動時エラーにする。
+            guard pattern == pattern.trimmingCharacters(in: .whitespacesAndNewlines), name == name.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                throw ConfigError.toolPatternHasSurroundingWhitespace(pattern)
+            }
+            guard !name.contains("*") else {
+                throw ConfigError.unsupportedToolPattern(pattern)
+            }
         }
         var seenFrom: Set<String> = []
         var seenTo: Set<String> = []
@@ -193,6 +203,8 @@ public enum ConfigError: Error, CustomStringConvertible {
     case pathMappingNotAbsolute(String, String)
     case duplicatePathMapping(String)
     case emptyToolPattern
+    case toolPatternHasSurroundingWhitespace(String)
+    case unsupportedToolPattern(String)
     case unknownKey(String)
     case pathMappingToRoot(String)
 
@@ -215,7 +227,11 @@ public enum ConfigError: Error, CustomStringConvertible {
         case .duplicatePathMapping(let path):
             return "pathMappings に重複があります: \(path)"
         case .emptyToolPattern:
-            return "allowedTools / deniedTools に空のパターンがあります"
+            return "ツールのパターンに空のものがあります"
+        case .toolPatternHasSurroundingWhitespace(let pattern):
+            return "ツールのパターンの前後、または末尾の * の直前に空白があります: \"\(pattern)\""
+        case .unsupportedToolPattern(let pattern):
+            return "ツールのパターンで * を使えるのは末尾の1つだけです: \(pattern)"
         case .unknownKey(let key):
             return "設定に未知のキーがあります（誤記ではありませんか）: \(key)"
         case .pathMappingToRoot(let from):

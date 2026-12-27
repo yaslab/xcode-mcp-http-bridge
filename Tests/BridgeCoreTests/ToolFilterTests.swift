@@ -83,4 +83,16 @@ struct ToolFilterTests {
         #expect(throws: (any Error).self) { try BridgeConfig(allowedTools: [""]).validate() }
         #expect(throws: (any Error).self) { try BridgeConfig(deniedTools: [" "]).validate() }
     }
+
+    @Test func unsupportedPatternsRejected() throws {
+        // 何にも一致しないパターンを黙って受け入れると、拒否したつもりのツールが許可される。
+        for pattern in ["*Write*", "Xcode*Write", "*Write", "Xcode**", " XcodeWrite", "XcodeWrite ", "Xcode*\n", "Xcode *", " *"] {
+            #expect(throws: ConfigError.self, "\(pattern)") { try BridgeConfig(deniedTools: [pattern]).validate() }
+            #expect(throws: ConfigError.self, "\(pattern)") { try BridgeConfig(allowedTools: [pattern]).validate() }
+            #expect(throws: ConfigError.self, "\(pattern)") {
+                try BridgeConfig(disableResultTextPathMappingTools: [pattern]).validate()
+            }
+        }
+        try BridgeConfig(allowedTools: ["*", "Xcode*"], deniedTools: ["BuildProject"]).validate()
+    }
 }

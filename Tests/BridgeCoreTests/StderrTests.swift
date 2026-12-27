@@ -1,7 +1,14 @@
 import Foundation
+import Synchronization
 import Testing
 
 @testable import BridgeCore
+
+#if canImport(System)
+    import System
+#else
+    import SystemPackage
+#endif
 
 struct StderrBufferTests {
     @Test func shortLinesAndFlush() {
@@ -72,5 +79,59 @@ struct StderrLogForwarderTests {
         }
         #expect(contents.contains("upstream_stderr_dropped"), "\(contents)")
         #expect(contents.contains("\"bytes\":\"1234\""), "\(contents)")
+    }
+}
+
+/// 子プロセスの終了後も、孫プロセスなどがstderrを開いたままの場合。
+struct StderrDrainerTests {
+    private struct DiscardSink: AuditSink {
+        func write(_ data: Data) {}
+    }
+
+    @Test func finishesWithoutEOFWhenWriterStaysOpen() async throws {
+        let pipe = try FileDescriptor.pipe()
+        try pipe.writeEnd.writeAll("last line\n".utf8)
+        let sink = BlockingSink()
+        sink.release()
+        let audit = AuditLog(sink: sink)
+        let started = ContinuousClock.now
+        await StderrDrainer.start(fd: pipe.readEnd, audit: audit) { true }.value
+        // 読むものがなくなれば、上限時間を待たずに終わる。
+        #expect(started.duration(to: .now) < .seconds(5))
+        #expect(await audit.flush(timeout: .seconds(10)))
+        #expect(sink.lines.contains { $0.contains("last line") })
+        try pipe.writeEnd.close()
+    }
+
+    @Test func finishesAtLimitWhileDataKeepsComing() async throws {
+        let pipe = try FileDescriptor.pipe()
+        let writeEnd = pipe.writeEnd
+        let start = ContinuousClock.now
+        let calls = Mutex(0)
+        // 時計を読むたびに100ミリ秒進め、同時に1行書き足す。読み取りの直前に
+        // 必ずデータがあるため、終わる理由は上限時間（1秒）だけになる。
+        // 上限が効かない場合も止まるよう、書き足す回数は制限する。
+        let task = StderrDrainer.start(
+            fd: pipe.readEnd, audit: AuditLog(sink: DiscardSink()),
+            now: {
+                let count = calls.withLock { calls in
+                    defer { calls += 1 }
+                    return calls
+                }
+                if count < 100 {
+                    do {
+                        try writeEnd.writeAll("line\n".utf8)
+                    } catch {
+                        Issue.record("パイプへ書けません: \(error)")
+                    }
+                }
+                return start.advanced(by: .milliseconds(100 * count))
+            },
+            isProcessFinished: { true }
+        )
+        await task.value
+        // 0〜900ミリ秒の10回は読み、1秒に達した11回目で打ち切る。
+        #expect(calls.withLock { $0 } == 11)
+        try writeEnd.close()
     }
 }

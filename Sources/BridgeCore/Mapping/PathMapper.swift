@@ -33,12 +33,15 @@ public struct PathMapping: Codable, Sendable, Equatable {
 ///
 /// 引数は文字列全体がマッピングのプレフィックスと一致する場合（と
 /// `file://` URI）にだけ置き換える。結果のテキスト・structuredContent・
-/// エラーメッセージは、埋め込まれたパスも置き換える。ただしファイル本文を
+/// エラーメッセージは、埋め込まれたパスも置き換える。structuredContent
+/// などの値全体が1つのパスなら、引数と同じ厳密な照合を使う。ただしファイル本文を
 /// 返すツールでは本文中のパスまで書き換わると編集が壊れるため、
 /// `disableResultTextPathMappingTools` に一致するツールでは結果テキストの
 /// 変換を無効にできる（structuredContent はプレフィックス一致のみ残る）。
 ///
-/// 制限: 空白を含むディレクトリ名は曖昧なため、`/Users/me/foo bar/x` の
+/// 制限: 括弧などの記号を含む隣のディレクトリ（`/Users/me/app(old)`）は、
+/// structuredContent の値全体がそのパスなら変換しないが、文章中では区切りと
+/// 区別できず途中まで変換するため、両者の結果が異なる。空白を含むディレクトリ名は曖昧なため、`/Users/me/foo bar/x` の
 /// ようなパスは `/Users/me/foo` のマッピングで途中まで変換される。
 public struct PathMapper: Sendable {
     /// 変換ルール1件。境界プレフィックスまで初期化時に構築しておく。
@@ -102,8 +105,10 @@ public struct PathMapper: Sendable {
         let rest = String(string.dropFirst("file://".count))
         // file:///path のみ変換する。host がある場合は変換しない。
         guard rest.hasPrefix("/") else { return string }
+        // `#L10` などのフラグメントやクエリはパスに含めない。
         // パーセントエンコーディングは解釈せず、そのままプレフィックス照合する。
-        return "file://" + rewrite(rest, rules: rules)
+        let path = rest.prefix { $0 != "#" && $0 != "?" }
+        return "file://" + rewrite(String(path), rules: rules) + rest.dropFirst(path.count)
     }
 
     private func rewrite(_ string: String, rules: [Rule]) -> String {
@@ -169,7 +174,7 @@ public struct PathMapper: Sendable {
                 return .unknown(
                     type: type,
                     textEnabled
-                        ? mapValue(value, transform: mapTextToContainer)
+                        ? mapValue(value, transform: mapStructuredStringToContainer)
                         : mapValueToContainer(value)
                 )
             default:
@@ -177,10 +182,10 @@ public struct PathMapper: Sendable {
             }
         }
         if let structured = result.structuredContent {
-            // テキストと同じ変換を適用し、content と結果を揃える。
+            // 文章はテキストと同じ変換を適用し、content と結果を揃える。
             result.structuredContent =
                 textEnabled
-                ? mapValue(structured, transform: mapTextToContainer)
+                ? mapValue(structured, transform: mapStructuredStringToContainer)
                 : mapValueToContainer(structured)
         }
         return result
@@ -204,7 +209,7 @@ public struct PathMapper: Sendable {
         case .serverError(let code, let message, let data):
             return MCPError.serverError(
                 code: code, message: mapTextToContainer(message),
-                data: data.map { mapValue($0, transform: mapTextToContainer) }
+                data: data.map { mapValue($0, transform: mapStructuredStringToContainer) }
             )
         case .resourceNotFound(let uri, let message):
             return MCPError.resourceNotFound(uri: mapToContainer(uri), message: map(message))
@@ -213,6 +218,22 @@ public struct PathMapper: Sendable {
         default:
             return error
         }
+    }
+
+    /// 構造化データ中の文字列を変換する。値全体が1つのパスなら境界が
+    /// 明確なので厳密に照合し、`/Users/me/app(old)` のような隣の
+    /// ディレクトリを途中まで変換しない。それ以外は文章として扱う。
+    private func mapStructuredStringToContainer(_ string: String) -> String {
+        Self.isSinglePath(string) ? mapToContainer(string) : mapTextToContainer(string)
+    }
+
+    /// 文字列全体が1つの絶対パス（または file URI）とみなせるか。
+    /// 空白や区切り文字を含むものは、`path:10: error` やパスの列挙と
+    /// 区別できないため対象にしない。末尾の `.` は文末と区別できない。
+    private static func isSinglePath(_ string: String) -> Bool {
+        let path = string.hasPrefix("file:///") ? string.dropFirst("file://".count) : string[...]
+        guard path.hasPrefix("/"), !path.hasSuffix(".") else { return false }
+        return !path.contains { $0.isWhitespace || ":,;\"'`".contains($0) }
     }
 
     /// テキスト中に埋め込まれたパスも置き換える（Mac側 → コンテナ側）。
@@ -282,6 +303,9 @@ public struct PathMapper: Sendable {
             let next = after.dropFirst().first
             return !(next?.isLetter == true || next?.isNumber == true)
         }
+        // `app+old`・`app@2x`・`app%20copy` は別のディレクトリ名。左境界では
+        // `@/path/args.resp` のように直前に来るため、右境界だけで見る。
+        if first == "+" || first == "@" || first == "%" { return false }
         return !isPathConstituent(first)
     }
 }

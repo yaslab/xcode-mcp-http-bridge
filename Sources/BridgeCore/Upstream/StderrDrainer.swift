@@ -19,23 +19,45 @@ import Synchronization
 /// 読み続けられない場合があるため、ブロッキング読み取りする。
 /// 読み取り自体は止めない（止めると上流がパイプ書き込みでブロックするため）。
 /// fd の所有権はこのスレッドに移る。close() 側で閉じると読み取り中の
-/// read が EBADF になるため、poll で定期的に起き、接続が閉じられたら
-/// 自分で fd を閉じて終わる。
+/// read が EBADF になるため、poll で定期的に起き、子プロセスが終了したら
+/// 残りを読み切ってから自分で fd を閉じて終わる。終了前に閉じると、
+/// 後始末中の子が SIGPIPE で落ち、終了時のログも失われる。
 enum StderrDrainer {
-    static func start(fd: FileDescriptor, audit: AuditLog, isClosed: @escaping @Sendable () -> Bool) {
+    /// 子プロセスの終了後に残りを読む上限時間。孫プロセスが stderr を
+    /// 持ち続けても終われるようにする。
+    static let finalDrainLimit: Duration = .seconds(1)
+
+    /// 読み取りを開始する。戻り値は、読み取りと監査ログへの転送が
+    /// すべて終わると完了するタスク。`now` は上限時間の判定に使う時計で、
+    /// 子プロセスの終了後、読み取りのたびに1回呼ぶ（テストで差し替える）。
+    static func start(
+        fd: FileDescriptor, audit: AuditLog, now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+        isProcessFinished: @escaping @Sendable () -> Bool
+    ) -> Task<Void, Never> {
         let buffer = StderrBuffer()
         let forwarder = StderrLogForwarder(audit: audit)
         let thread = Thread {
             var bytes = [UInt8](repeating: 0, count: 64 << 10)
+            var drainDeadline: ContinuousClock.Instant?
             loop: while true {
-                guard !isClosed() else { break }
+                let finished = isProcessFinished()
+                if finished {
+                    let current = now()
+                    let deadline = drainDeadline ?? current.advanced(by: finalDrainLimit)
+                    drainDeadline = deadline
+                    guard current < deadline else { break }
+                }
                 var pollFD = pollfd(fd: fd.rawValue, events: Int16(POLLIN), revents: 0)
-                let ready = poll(&pollFD, 1, 500)
+                let ready = poll(&pollFD, 1, finished ? 0 : 500)
                 if ready < 0 {
                     if errno == EINTR { continue }
                     break
                 }
-                if ready == 0 { continue }
+                if ready == 0 {
+                    // 終了を確認した後に読むものがなければ、読み切っている。
+                    if finished { break }
+                    continue
+                }
                 if pollFD.revents & Int16(POLLIN | POLLHUP) != 0 {
                     let count = bytes.withUnsafeMutableBytes { read(fd.rawValue, $0.baseAddress, $0.count) }
                     if count <= 0 { break }
@@ -62,6 +84,7 @@ enum StderrDrainer {
         }
         thread.name = "\(BridgeInfo.name).stderr"
         thread.start()
+        return forwarder.task
     }
 }
 
@@ -95,6 +118,8 @@ final class StderrLogForwarder: Sendable {
 
     private let continuation: AsyncStream<String>.Continuation
     private let dropped = DroppedCounter()
+    /// 転送タスク。`finish()` 後、溜まった行を書き終えると完了する。
+    let task: Task<Void, Never>
 
     /// 破棄された行数（報告済み分を除く。テスト用）。
     var pendingDroppedLineCount: Int { dropped.pendingLines }
@@ -102,7 +127,7 @@ final class StderrLogForwarder: Sendable {
     init(audit: AuditLog, capacity: Int = StderrLogForwarder.queueCapacity) {
         let (lines, continuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(capacity))
         self.continuation = continuation
-        Task { [dropped] in
+        task = Task { [dropped] in
             func reportDropped() async {
                 let counts = dropped.take()
                 let (lineCount, byteCount) = (counts.lines, counts.bytes)
@@ -114,7 +139,7 @@ final class StderrLogForwarder: Sendable {
                 }
             }
             for await line in lines {
-                await audit.log(event: "upstream_stderr", fields: ["line": line])
+                await audit.log(event: "upstream_stderr", fields: ["line": line], lowPriority: true)
                 await reportDropped()
             }
             await reportDropped()

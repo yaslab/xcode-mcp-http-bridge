@@ -103,6 +103,25 @@ actor ToolSyncCoordinator {
         }
     }
 
+    /// 指定した世代が実行中なら、その終了まで待つ（結果は問わない）。
+    /// 世代はdeadlineで必ず終わるため、待ち続けることはない。
+    func waitForGenerationEnd(_ target: Int) async {
+        guard running, generation == target, let deadline = generationDeadline, !Task.isCancelled else { return }
+        let id = UUID()
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    registerWaiter(id: id, generation: target, deadline: deadline, continuation: continuation, in: &generationEndWaiters)
+                }
+            } onCancel: {
+                Task { await self.cancelGenerationEndWaiter(id: id) }
+            }
+        } catch {
+            // deadline超過・キャンセル・shutdown。いずれも待つ必要がなくなった
+            // だけで、呼び出し側が状態を判定し直すため、エラーは使わない。
+        }
+    }
+
     /// 待機者全員を CancellationError で解放し、以後の同期を拒否する。
     /// 実行中の世代はキャンセルされ、遅れて戻っても結果は適用されない。
     func shutdown() {
