@@ -10,12 +10,6 @@ import Testing
     import SystemPackage
 #endif
 
-#if canImport(Glibc)
-    import Glibc
-#elseif canImport(Darwin)
-    import Darwin
-#endif
-
 struct StderrBufferTests {
     @Test func shortLinesAndFlush() {
         let buffer = StderrBuffer()
@@ -109,28 +103,35 @@ struct StderrDrainerTests {
         try pipe.writeEnd.close()
     }
 
-    @Test func finishesWithinLimitWhileWriterKeepsWriting() async throws {
+    @Test func finishesAtLimitWhileDataKeepsComing() async throws {
         let pipe = try FileDescriptor.pipe()
-        // 読み取り側の複製を持ち続け、書き込み側がSIGPIPEを受けないようにする。
-        let keptReadEnd = try pipe.readEnd.duplicate()
-        let writeFD = pipe.writeEnd.rawValue
-        try #require(fcntl(writeFD, F_SETFL, O_NONBLOCK) == 0)
-        let stopped = Atomic(false)
-        let started = ContinuousClock.now
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask {
-                let chunk = [UInt8](repeating: UInt8(ascii: "x"), count: 4096)
-                while !stopped.load(ordering: .relaxed) {
-                    // パイプが一杯のときの失敗は、次の周回で書き直すので問題ない。
-                    if write(writeFD, chunk, chunk.count) < 0 { await Task.yield() }
+        let writeEnd = pipe.writeEnd
+        let start = ContinuousClock.now
+        let calls = Mutex(0)
+        // 時計を読むたびに100ミリ秒進め、同時に1行書き足す。読み取りの直前に
+        // 必ずデータがあるため、終わる理由は上限時間（1秒）だけになる。
+        // 上限が効かない場合も止まるよう、書き足す回数は制限する。
+        let task = StderrDrainer.start(
+            fd: pipe.readEnd, audit: AuditLog(sink: DiscardSink()),
+            now: {
+                let count = calls.withLock { calls in
+                    defer { calls += 1 }
+                    return calls
                 }
-            }
-            await StderrDrainer.start(fd: pipe.readEnd, audit: AuditLog(sink: DiscardSink())) { true }.value
-            stopped.store(true, ordering: .relaxed)
-        }
-        // 途切れずに書かれている間も、上限時間（1秒）で打ち切る。
-        #expect(started.duration(to: .now) < .seconds(10))
-        try pipe.writeEnd.close()
-        try keptReadEnd.close()
+                if count < 100 {
+                    do {
+                        try writeEnd.writeAll("line\n".utf8)
+                    } catch {
+                        Issue.record("パイプへ書けません: \(error)")
+                    }
+                }
+                return start.advanced(by: .milliseconds(100 * count))
+            },
+            isProcessFinished: { true }
+        )
+        await task.value
+        // 0〜900ミリ秒の10回は読み、1秒に達した11回目で打ち切る。
+        #expect(calls.withLock { $0 } == 11)
+        try writeEnd.close()
     }
 }

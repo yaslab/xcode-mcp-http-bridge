@@ -178,17 +178,19 @@ struct ToolSynchronizerTests {
         Tool(name: name, description: description, inputSchema: ["type": "object", "properties": [:]])
     }
 
-    private func makeSynchronizer(fetch: FakeFetch, registry: FakeToolRegistry, auditCapture: AuditCapture? = nil) -> ToolSynchronizer {
-        let audit: AuditLog
-        if let auditCapture {
-            audit = AuditLog(sink: CaptureSink(capture: auditCapture))
+    private func makeSynchronizer(fetch: FakeFetch, registry: FakeToolRegistry, auditCapture: AuditCapture? = nil, audit: AuditLog? = nil) -> ToolSynchronizer {
+        let auditLog: AuditLog
+        if let audit {
+            auditLog = audit
+        } else if let auditCapture {
+            auditLog = AuditLog(sink: CaptureSink(capture: auditCapture))
         } else {
-            audit = AuditLog(sink: DiscardSink())
+            auditLog = AuditLog(sink: DiscardSink())
         }
         return ToolSynchronizer(
             fetchTools: { timeout in try await fetch.fetch(timeout: timeout) },
             addTool: { tool in await registry.add(tool) },
-            audit: audit,
+            audit: auditLog,
             toolSyncTimeout: .seconds(60)
         )
     }
@@ -202,6 +204,26 @@ struct ToolSynchronizerTests {
         Issue.record("条件が満たされませんでした: \(description)")
     }
 
+    /// 適用の途中でタイムアウトさせるテストの制限時間。負荷の高い環境でも、
+    /// 取得が終わって適用が始まるまでに切れない長さにする。
+    private let applyTimeout: Duration = .seconds(1)
+
+    /// ゲートで止めた最初の取得中に、同期をタイムアウトさせる。
+    /// 負荷が高いと取得が始まる前に時間切れになり、その場合は再同期の
+    /// 対象もないため、取得が始まるまで同期をやり直す。
+    private func timeOutDuringFetch(_ synchronizer: ToolSynchronizer, _ fetch: FakeFetch) async throws {
+        for _ in 0..<100 {
+            await #expect(throws: ToolSyncError.self) {
+                try await synchronizer.sync(timeout: .milliseconds(50))
+            }
+            if fetch.callCount > 0 { return }
+            // 時間切れと入れ違いに始まった取得を見落とさないよう、少し待つ。
+            try await Task.sleep(for: .milliseconds(50))
+            if fetch.callCount > 0 { return }
+        }
+        Issue.record("取得が始まりませんでした")
+    }
+
     @Test func lateFetchAfterTimeoutDoesNotApplyOldSnapshot() async throws {
         // タイムアウト後に旧世代の取得が正常終了しても、その古い
         // スナップショットは適用されず、再同期の新しい取得で収束する。
@@ -212,9 +234,7 @@ struct ToolSynchronizerTests {
         fetch.enqueue([tool("old_tool")], gate: fetchGate)
         fetch.enqueue([tool("new_tool")])
 
-        await #expect(throws: ToolSyncError.self) {
-            try await synchronizer.sync(timeout: .milliseconds(50))
-        }
+        try await timeOutDuringFetch(synchronizer, fetch)
         // 旧世代の取得を遅れて正常終了させる。
         fetchGate.release()
 
@@ -237,7 +257,7 @@ struct ToolSynchronizerTests {
         let addGate = registry.gateAdd(of: "b_tool")
         fetch.enqueue([tool("a_tool"), tool("b_tool")])
         await #expect(throws: ToolSyncError.self) {
-            try await synchronizer.sync(timeout: .milliseconds(200))
+            try await synchronizer.sync(timeout: applyTimeout)
         }
         #expect(registry.addAttempts == ["a_tool", "b_tool"])
 
@@ -266,7 +286,7 @@ struct ToolSynchronizerTests {
         let removeGate = registry.gateRemove(of: "b_tool")
         fetch.enqueue([tool("a_tool")])
         await #expect(throws: ToolSyncError.self) {
-            try await synchronizer.sync(timeout: .milliseconds(200))
+            try await synchronizer.sync(timeout: applyTimeout)
         }
         #expect(registry.removeAttempts == ["b_tool"])
 
@@ -348,7 +368,7 @@ struct ToolSynchronizerTests {
         fetch.enqueue([tool("a_tool"), tool("b_tool")])
 
         await #expect(throws: ToolSyncError.self) {
-            try await synchronizer.sync(timeout: .milliseconds(200))
+            try await synchronizer.sync(timeout: applyTimeout)
         }
         #expect(registry.addAttempts == ["a_tool"])
         addGate.release()
@@ -371,9 +391,7 @@ struct ToolSynchronizerTests {
         fetch.enqueueError(TransientFetchError())
         fetch.enqueue([tool("new_tool")])
 
-        await #expect(throws: ToolSyncError.self) {
-            try await synchronizer.sync(timeout: .milliseconds(50))
-        }
+        try await timeOutDuringFetch(synchronizer, fetch)
         fetchGate.release()
 
         try await waitUntil("再同期で new_tool が登録される") {
@@ -393,9 +411,7 @@ struct ToolSynchronizerTests {
         fetch.enqueueError(TransientFetchError())
         fetch.enqueue([tool("new_tool")])
 
-        await #expect(throws: ToolSyncError.self) {
-            try await synchronizer.sync(timeout: .milliseconds(50))
-        }
+        try await timeOutDuringFetch(synchronizer, fetch)
         fetchGate.release()
 
         try await waitUntil("再同期で new_tool が登録される") {
@@ -448,7 +464,8 @@ struct ToolSynchronizerTests {
         let fetch = FakeFetch()
         let registry = FakeToolRegistry()
         let capture = AuditCapture()
-        let synchronizer = makeSynchronizer(fetch: fetch, registry: registry, auditCapture: capture)
+        let audit = AuditLog(sink: CaptureSink(capture: capture))
+        let synchronizer = makeSynchronizer(fetch: fetch, registry: registry, audit: audit)
         let (firstGate, rerunGate) = (Gate(), Gate())
         fetch.enqueueError(TransientFetchError(), gate: firstGate)
         fetch.enqueue([tool("new_tool")], gate: rerunGate)
@@ -473,7 +490,36 @@ struct ToolSynchronizerTests {
         try await waitUntil("予約が片付く") { await !synchronizer.isResyncScheduled }
         #expect(fetch.callCount == 2)
         #expect(registry.tools.keys.sorted() == ["new_tool"])
+        // 記録は別スレッドで書かれるため、書き終わってから確認する。
+        try #require(await audit.flush(timeout: .seconds(10)))
+        #expect(capture.lines.contains { $0.contains("tools_synced") })
         #expect(!capture.lines.contains { $0.contains("tools_resync_failed") })
+    }
+
+    @Test func failedRerunAfterSuccessKeepsScheduledResync() async throws {
+        // 上の逆順。同じ世代の最初の取得が成功していても、その後の再実行が
+        // 失敗したら、再同期して最新の一覧へ収束する。
+        let fetch = FakeFetch()
+        let registry = FakeToolRegistry()
+        let synchronizer = makeSynchronizer(fetch: fetch, registry: registry)
+        let firstGate = Gate()
+        fetch.enqueue([tool("old_tool")], gate: firstGate)
+        fetch.enqueueError(TransientFetchError())
+        fetch.enqueue([tool("new_tool")])
+
+        let first = Task { try await synchronizer.sync() }
+        try await waitUntil("最初の取得が始まる") { fetch.callCount == 1 }
+        let joined = Task { try await synchronizer.sync() }
+        try await waitUntil("2つ目の同期が合流する") { await synchronizer.pendingSyncCount == 2 }
+        firstGate.release()
+        await #expect(throws: TransientFetchError.self) { try await first.value }
+        await #expect(throws: TransientFetchError.self) { try await joined.value }
+
+        try await waitUntil("再同期で new_tool に置き換わる") {
+            await synchronizer.registeredToolsSnapshot.keys.sorted() == ["new_tool"]
+        }
+        #expect(fetch.callCount == 3)
+        #expect(registry.tools == (await synchronizer.registeredToolsSnapshot))
     }
 
     @Test func resyncThreeTransientFailuresRecordAuditLog() async throws {
@@ -490,9 +536,7 @@ struct ToolSynchronizerTests {
         fetch.enqueueError(TransientFetchError())
         fetch.enqueue([tool("should_not_fetch")])
 
-        await #expect(throws: ToolSyncError.self) {
-            try await synchronizer.sync(timeout: .milliseconds(50))
-        }
+        try await timeOutDuringFetch(synchronizer, fetch)
         fetchGate.release()
 
         try await waitUntil("tools_resync_failed が記録される") {
@@ -515,9 +559,7 @@ struct ToolSynchronizerTests {
         fetch.enqueueError(ToolSyncError.repeatedCursor("cursor-1"))
         fetch.enqueue([tool("should_not_fetch")])
 
-        await #expect(throws: ToolSyncError.self) {
-            try await synchronizer.sync(timeout: .milliseconds(50))
-        }
+        try await timeOutDuringFetch(synchronizer, fetch)
         fetchGate.release()
 
         try await waitUntil("tools_resync_failed が記録される") {
@@ -542,15 +584,13 @@ struct ToolSynchronizerTests {
         fetch.enqueueError(TransientFetchError())
         fetch.enqueue([tool("should_not_fetch")])
 
-        await #expect(throws: ToolSyncError.self) {
-            try await synchronizer.sync(timeout: .milliseconds(50))
-        }
+        try await timeOutDuringFetch(synchronizer, fetch)
         fetchGate.release()
         try await waitUntil("再同期の取得が始まる") { fetch.callCount == 2 }
 
         let external = Task { try await synchronizer.sync() }
         // 外部同期が実行中世代への再実行予約として登録されるまで待つ。
-        try await Task.sleep(for: .milliseconds(200))
+        try await waitUntil("外部同期が合流する") { await synchronizer.pendingSyncCount == 2 }
         attemptGate.release()
         await #expect(throws: TransientFetchError.self) {
             try await external.value
@@ -577,9 +617,7 @@ struct ToolSynchronizerTests {
         fetch.enqueue([tool("new_tool")], gate: attemptGate)
         fetch.enqueue([tool("should_not_fetch")])
 
-        await #expect(throws: ToolSyncError.self) {
-            try await synchronizer.sync(timeout: .milliseconds(50))
-        }
+        try await timeOutDuringFetch(synchronizer, fetch)
         fetchGate.release()
         try await waitUntil("再同期の取得が始まる") { fetch.callCount == 2 }
 

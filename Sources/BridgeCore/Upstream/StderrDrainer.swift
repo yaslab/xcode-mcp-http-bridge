@@ -28,8 +28,12 @@ enum StderrDrainer {
     static let finalDrainLimit: Duration = .seconds(1)
 
     /// 読み取りを開始する。戻り値は、読み取りと監査ログへの転送が
-    /// すべて終わると完了するタスク。
-    static func start(fd: FileDescriptor, audit: AuditLog, isProcessFinished: @escaping @Sendable () -> Bool) -> Task<Void, Never> {
+    /// すべて終わると完了するタスク。`now` は上限時間の判定に使う時計で、
+    /// 子プロセスの終了後、読み取りのたびに1回呼ぶ（テストで差し替える）。
+    static func start(
+        fd: FileDescriptor, audit: AuditLog, now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+        isProcessFinished: @escaping @Sendable () -> Bool
+    ) -> Task<Void, Never> {
         let buffer = StderrBuffer()
         let forwarder = StderrLogForwarder(audit: audit)
         let thread = Thread {
@@ -38,10 +42,10 @@ enum StderrDrainer {
             loop: while true {
                 let finished = isProcessFinished()
                 if finished {
-                    let now = ContinuousClock.now
-                    let deadline = drainDeadline ?? now.advanced(by: finalDrainLimit)
+                    let current = now()
+                    let deadline = drainDeadline ?? current.advanced(by: finalDrainLimit)
                     drainDeadline = deadline
-                    guard now < deadline else { break }
+                    guard current < deadline else { break }
                 }
                 var pollFD = pollfd(fd: fd.rawValue, events: Int16(POLLIN), revents: 0)
                 let ready = poll(&pollFD, 1, finished ? 0 : 500)

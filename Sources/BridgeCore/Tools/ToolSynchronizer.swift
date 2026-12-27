@@ -128,8 +128,9 @@ actor ToolSynchronizer {
     /// 実行を開始した最新の同期世代。deadline超過で置き換わった
     /// 旧世代の処理が後から登録を書き換えないよう照合する。
     private var latestSyncGeneration = 0
-    /// 適用まで成功した最新の同期世代。
-    private var latestAppliedGeneration = 0
+    /// 最後の試行が適用まで成功した同期世代。同じ世代でも、成功の後の
+    /// 再実行が失敗したら nil に戻す（古い成功で再同期を省かないため）。
+    private var convergedGeneration: Int?
     private var isShutdown = false
     /// 適用フェーズに入っている処理の数（ロック待ちを含む）。
     /// shutdown は取得の完了を待たないが、適用の中断完了は待つ。
@@ -307,7 +308,7 @@ actor ToolSynchronizer {
                     registeredTools[tool.name] = tool
                 }
                 try checkValidity(generation: generation, deadline: deadline)
-                latestAppliedGeneration = max(latestAppliedGeneration, generation)
+                convergedGeneration = generation
             } catch {
                 releaseApplyLock()
                 throw error
@@ -367,6 +368,9 @@ actor ToolSynchronizer {
     private func scheduleResyncIfNeeded(generation: Int, error: any Error) {
         guard !isShutdown, generation >= latestSyncGeneration else { return }
         guard !Self.isNonRetryableResyncError(error) else { return }
+        if convergedGeneration == generation {
+            convergedGeneration = nil
+        }
         resyncScheduledGeneration = max(resyncScheduledGeneration ?? generation, generation)
         guard resyncTask == nil else { return }
         resyncTask = Task { [weak self] in
@@ -454,7 +458,7 @@ actor ToolSynchronizer {
                 attempts = 0
                 externalSyncRequestedDuringResync = false
             }
-            if latestAppliedGeneration == scheduled {
+            if convergedGeneration == scheduled {
                 // 予約後に同じ世代の再実行が成功し、既に収束している。
                 break resyncLoop
             }
