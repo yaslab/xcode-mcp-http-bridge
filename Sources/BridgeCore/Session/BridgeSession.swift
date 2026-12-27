@@ -50,13 +50,15 @@ public actor BridgeSession {
         let upstream = try await UpstreamConnection.connect(config: config, audit: audit, timeout: max(remaining(), .zero))
         let mapper = PathMapper(
             mappings: config.pathMappings,
-            disableResultTextPathMappingTools: config.disableResultTextPathMappingTools)
+            disableResultTextPathMappingTools: config.disableResultTextPathMappingTools
+        )
         // 上流の instructions を下流へ中継する。capabilities はツール0件でも
         // tools を宣言できるよう明示する（後から list_changed で増えても使える）。
         let server = Server(
             name: BridgeInfo.name, version: BridgeInfo.version,
             instructions: upstream.instructions,
-            capabilities: Server.Capabilities(tools: .init(listChanged: true)))
+            capabilities: Server.Capabilities(tools: .init(listChanged: true))
+        )
         let transport = StatefulHTTPServerTransport(
             validators: [
                 BridgeOriginValidator(port: config.port, extraAllowedHosts: [config.listenHost]),
@@ -75,7 +77,8 @@ public actor BridgeSession {
             let dummy = await server.addTool(
                 Tool(
                     name: "__bridge_placeholder__", description: "placeholder",
-                    inputSchema: ["type": "object", "properties": [:]])
+                    inputSchema: ["type": "object", "properties": [:]]
+                )
             ) { _, _ in .text("") }
             await dummy.remove()
             // 変更通知・進捗通知を取りこぼさないよう、ハンドラー登録を初回同期より先に行う。
@@ -160,6 +163,7 @@ public actor BridgeSession {
         await upstream.close()
         await audit.log(
             event: "session_closed",
-            fields: sessionID.map { ["session": $0] } ?? [:])
+            fields: sessionID.map { ["session": $0] } ?? [:]
+        )
     }
 }

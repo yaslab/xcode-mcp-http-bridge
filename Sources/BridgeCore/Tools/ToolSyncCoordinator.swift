@@ -56,7 +56,8 @@ actor ToolSyncCoordinator {
                     try await withCheckedThrowingContinuation { continuation in
                         registerWaiter(
                             id: endWaiterID, generation: waitedGeneration, deadline: ownDeadline,
-                            continuation: continuation, in: &generationEndWaiters)
+                            continuation: continuation, in: &generationEndWaiters
+                        )
                     }
                 } onCancel: {
                     Task { await self.cancelGenerationEndWaiter(id: endWaiterID) }
@@ -92,7 +93,8 @@ actor ToolSyncCoordinator {
                 try await withCheckedThrowingContinuation { continuation in
                     registerWaiter(
                         id: waiterID, generation: waiterGeneration, deadline: waiterDeadline,
-                        continuation: continuation, in: &waiters)
+                        continuation: continuation, in: &waiters
+                    )
                 }
             } onCancel: {
                 Task { await self.cancelWaiter(id: waiterID) }

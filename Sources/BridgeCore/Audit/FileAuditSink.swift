@@ -59,11 +59,13 @@ struct FileAuditSink: AuditSink {
         let url = URL(fileURLWithPath: path)
         do {
             try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
         } catch {
             // 後段の作成・オープンも失敗して nil になるが、原因を残す。
             FileHandle.standardError.write(
-                Data("警告: 監査ログのディレクトリを作成できません: \(url.deletingLastPathComponent().path): \(error)\n".utf8))
+                Data("警告: 監査ログのディレクトリを作成できません: \(url.deletingLastPathComponent().path): \(error)\n".utf8)
+            )
         }
         if !FileManager.default.fileExists(atPath: path) {
             _ = operations.createFile(path)
@@ -71,17 +73,20 @@ struct FileAuditSink: AuditSink {
             // 既存ファイルも権限を絞る（引数＝ソースコードが残るため）。
             do {
                 try FileManager.default.setAttributes(
-                    [.posixPermissions: 0o600], ofItemAtPath: path)
+                    [.posixPermissions: 0o600], ofItemAtPath: path
+                )
             } catch {
                 FileHandle.standardError.write(
-                    Data("警告: 監査ログファイルの権限を0600にできません: \(path): \(error)\n".utf8))
+                    Data("警告: 監査ログファイルの権限を0600にできません: \(path): \(error)\n".utf8)
+                )
             }
             do {
                 size = try FileManager.default.attributesOfItem(atPath: path)[.size] as? Int ?? 0
             } catch {
                 // サイズ不明のまま0として始めるとローテーション判定がずれるため記録する。
                 FileHandle.standardError.write(
-                    Data("警告: 監査ログファイルのサイズを取得できません: \(path): \(error)\n".utf8))
+                    Data("警告: 監査ログファイルのサイズを取得できません: \(path): \(error)\n".utf8)
+                )
             }
         }
         let handle: FileHandle
@@ -116,7 +121,8 @@ struct FileAuditSink: AuditSink {
         } catch {
             writeFailureCount += 1
             FileHandle.standardError.write(
-                Data("警告: 監査ログ書き込み失敗（\(writeFailureCount)件目）: \(error)\n".utf8))
+                Data("警告: 監査ログ書き込み失敗（\(writeFailureCount)件目）: \(error)\n".utf8)
+            )
             FileHandle.standardError.write(data)
         }
     }
@@ -133,7 +139,8 @@ struct FileAuditSink: AuditSink {
         } catch {
             // 閉じ損ねても退避と追記継続は試みるが、失敗は記録する。
             FileHandle.standardError.write(
-                Data("警告: 監査ログファイルを閉じられません: \(path): \(error)\n".utf8))
+                Data("警告: 監査ログファイルを閉じられません: \(path): \(error)\n".utf8)
+            )
         }
         fileHandle = nil
         let rotated = path + ".1"
@@ -142,7 +149,8 @@ struct FileAuditSink: AuditSink {
         } catch {
             rotationFailureCount += 1
             FileHandle.standardError.write(
-                Data("警告: 監査ログのローテーション失敗（\(rotationFailureCount)件目）: \(error)。既存ファイルへ追記を継続します。\n".utf8))
+                Data("警告: 監査ログのローテーション失敗（\(rotationFailureCount)件目）: \(error)。既存ファイルへ追記を継続します。\n".utf8)
+            )
             // 元のファイルはそのまま残っているはずなので、追記用に開き直す。
             // 追記位置へ移れないまま書くと既存ログを上書きするため、その場合は開けない扱いにする。
             do {
@@ -154,7 +162,8 @@ struct FileAuditSink: AuditSink {
             }
             if fileHandle == nil {
                 FileHandle.standardError.write(
-                    Data("警告: 監査ログファイルを開き直せません: \(path)。標準エラーへ出力します。\n".utf8))
+                    Data("警告: 監査ログファイルを開き直せません: \(path)。標準エラーへ出力します。\n".utf8)
+                )
             }
             nextRotationAttempt = bytesWritten + Self.rotationRetryInterval
             return
@@ -162,7 +171,8 @@ struct FileAuditSink: AuditSink {
         guard operations.createFile(path) else {
             rotationFailureCount += 1
             FileHandle.standardError.write(
-                Data("警告: ローテーション後の監査ログファイルを作成できません: \(path)。標準エラーへ出力します。\n".utf8))
+                Data("警告: ローテーション後の監査ログファイルを作成できません: \(path)。標準エラーへ出力します。\n".utf8)
+            )
             bytesWritten = 0
             nextRotationAttempt = maxFileSize
             return
@@ -172,7 +182,8 @@ struct FileAuditSink: AuditSink {
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
         } catch {
             FileHandle.standardError.write(
-                Data("警告: 監査ログファイルの権限を0600にできません: \(path): \(error)\n".utf8))
+                Data("警告: 監査ログファイルの権限を0600にできません: \(path): \(error)\n".utf8)
+            )
         }
         do {
             fileHandle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
@@ -182,7 +193,8 @@ struct FileAuditSink: AuditSink {
         if fileHandle == nil {
             rotationFailureCount += 1
             FileHandle.standardError.write(
-                Data("警告: 監査ログのローテーション後にファイルを開けません: \(path)。標準エラーへ出力します。\n".utf8))
+                Data("警告: 監査ログのローテーション後にファイルを開けません: \(path)。標準エラーへ出力します。\n".utf8)
+            )
         }
         bytesWritten = 0
         nextRotationAttempt = maxFileSize
